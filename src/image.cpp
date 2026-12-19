@@ -6,6 +6,10 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+// so that a project using the library does not have to name these itself
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

@@ -5,6 +5,7 @@
 #include "mesh_builder.h"
 
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <unordered_map>
 
@@ -332,7 +333,10 @@ struct MeshBuilder {
         warn("zero-area triangles", list.degenerate);
         warn("degenerate or self-intersecting polygons, split as a fan", fanned);
         warn(normals.mapping == Layer::None ? "no normals in file, flat normals generated" : "zero-length or missing normals replaced by the face normal", list.badNormals);
-        warn("no UVs in file", uvs.mapping == Layer::None ? 1 : 0);
+        // only worth telling when something would be drawn with a texture
+        bool textured = false;
+        for (uint32_t m : materials) textured |= m < out.materials.size() && out.materials[m].diffuseTexture != kNoTexture;
+        warn("no UVs in file", uvs.mapping == Layer::None && textured ? 1 : 0);
         warn("corners with an invalid UV index", badUv);
         warn("polygons with an invalid material index", badMat);
         assembler.Add(name, list, materials);
@@ -486,9 +490,10 @@ Result LoadMemory(const void* data, size_t size, Model& out, const ModelOptions&
     return r;
 }
 
-Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& options)
+Result Load(const std::wstring& name, Model& out, const ModelOptions& options)
 {
     out = {};
+    const std::filesystem::path path(name);
     char magic[4] = {};
     std::ifstream file(path, std::ios::binary);
     file.read(magic, sizeof magic);
@@ -506,7 +511,37 @@ Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& o
         r = fbx::LoadFile(path, doc);
         if (r) BuildModel(doc, out, options);
     }
-    if (r && options.loadTextures) LoadTextures(out, path, options);
+    if (r && options.loadTextures) LoadTextures(out, name, options);
     return r;
+}
+
+Result Load(const std::string& utf8Path, Model& out, const ModelOptions& options)
+{
+    try {
+        return Load(std::filesystem::u8path(utf8Path).native(), out, options);
+    } catch (const std::exception&) {
+        out = {};
+        return {false, "the path is not valid UTF-8", 0};
+    }
+}
+
+void CopyPositions(const Mesh& mesh, float* out)
+{
+    for (const Vertex& v : mesh.vertices) out = std::copy(v.position, v.position + 3, out);
+}
+
+void CopyNormals(const Mesh& mesh, float* out)
+{
+    for (const Vertex& v : mesh.vertices) out = std::copy(v.normal, v.normal + 3, out);
+}
+
+void CopyTangents(const Mesh& mesh, float* out)
+{
+    for (const Vertex& v : mesh.vertices) out = std::copy(v.tangent, v.tangent + 4, out);
+}
+
+void CopyUvs(const Mesh& mesh, float* out)
+{
+    for (const Vertex& v : mesh.vertices) out = std::copy(v.uv, v.uv + 2, out);
 }
 }

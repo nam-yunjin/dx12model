@@ -5,7 +5,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-namespace dxm::dx12 {
+namespace dxm {
+namespace dx12 {
 struct GpuMesh {
     D3D12_VERTEX_BUFFER_VIEW vertexView{};
     D3D12_INDEX_BUFFER_VIEW indexView{};
@@ -31,4 +32,5 @@ HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, con
 
 void Bind(ID3D12GraphicsCommandList* commandList, const GpuMesh& mesh);
 void Draw(ID3D12GraphicsCommandList* commandList, const SubMesh& subMesh, UINT instances = 1);
+}
 }

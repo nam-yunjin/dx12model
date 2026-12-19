@@ -47,8 +47,13 @@ in their rest pose. A part that cannot be read is left out and reported in `Mode
 
 `dxm::LoadMemory(data, size, model)` does the same for a file that is already in memory.
 
-Add `include` to the include path and link `build\dx12model.lib` with `d3d12.lib`, `ole32.lib` and `windowscodecs.lib`;
-the last two are part of Windows and decode PNG and JPEG. Without D3D12, `dx12model/model.h` alone gives the meshes.
+To use it, add `include` to the include path and either add `single\dx12model.cpp` to your project, compiled as
+C++17 without a precompiled header, or link `build\dx12model.lib`. Your own code can stay C++14: `model.h`, `dx12.h`,
+`image.h` and `result.h` compile that way, only `fbx.h` needs C++17. The Windows libraries that decode PNG and JPEG
+are linked automatically. Without D3D12, `dx12model/model.h` alone gives the meshes.
+
+Paths are `std::wstring`, or UTF-8 in a `std::string`. For an engine that keeps one vertex buffer per attribute,
+`CopyPositions`, `CopyNormals`, `CopyTangents` and `CopyUvs` write one attribute of a mesh to an array of its own.
 Textures are looked up at the stored path, next to the model, then in `ModelOptions::textureDirs`, also as a converted
 `.dds`. A texture that cannot be loaded becomes a warning and the material colour is used.
 

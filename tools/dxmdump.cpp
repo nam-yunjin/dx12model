@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -120,12 +121,15 @@ void PrintMeshes(const dxm::Model& model, double loadMs)
     }
     std::printf("materials    %zu\n", model.materials.size());
     for (const dxm::Material& m : model.materials) {
+        std::printf("material     %s: colour (%.3f, %.3f, %.3f, %.3f), %s%s\n", m.name.c_str(), m.diffuse[0], m.diffuse[1], m.diffuse[2], m.diffuse[3],
+                    m.diffuseTexture == dxm::kNoTexture ? "no texture" : ("texture " + model.textures[m.diffuseTexture].path).c_str(),
+                    m.doubleSided ? ", double sided" : "");
         if (m.alphaMode == dxm::AlphaMode::Mask) std::printf("alpha        %s: mask, cutoff %g\n", m.name.c_str(), m.alphaCutoff);
         if (m.alphaMode == dxm::AlphaMode::Blend) std::printf("alpha        %s: blend, %g\n", m.name.c_str(), m.diffuse[3]);
     }
     for (const dxm::Texture& t : model.textures)
         std::printf("texture      %s: %ux%u, %zu mips, format %d, %s, %.1f%% transparent\n", t.path.c_str(), t.image.width, t.image.height, t.image.levels.size(),
-                    int(t.image.format), t.image.empty() ? "not loaded" : t.file.empty() ? "embedded" : t.file.filename().u8string().c_str(),
+                    int(t.image.format), t.image.empty() ? "not loaded" : t.file.empty() ? "embedded" : std::filesystem::path(t.file).filename().u8string().c_str(),
                     double(t.image.transparency) * 100);
     for (const dxm::Warning& w : model.warnings) std::printf("warning      %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
     std::printf("load         %.3f ms\n", loadMs);

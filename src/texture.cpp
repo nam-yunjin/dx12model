@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 
@@ -53,23 +54,26 @@ std::string LoadTexture(Texture& t, const fs::path& modelDir, const std::vector<
 {
     std::string error;
     if (!t.embedded.empty() && DecodeImage(t.embedded.data(), t.embedded.size(), t.image, error)) return {};
-    t.file = FindFile(t.path, modelDir, searchDirs);
-    if (t.file.empty()) return error.empty() ? "texture file not found" : "embedded texture: " + error;
+    const fs::path file = FindFile(t.path, modelDir, searchDirs);
+    t.file = file.native();
+    if (file.empty()) return error.empty() ? "texture file not found" : "embedded texture: " + error;
     std::vector<uint8_t> bytes;
-    if (!ReadFile(t.file, bytes)) return "texture file cannot be read";
+    if (!ReadFile(file, bytes)) return "texture file cannot be read";
     return DecodeImage(bytes.data(), bytes.size(), t.image, error) ? std::string{} : "texture: " + error;
 }
 }
 
-void LoadTextures(Model& model, const fs::path& modelFile, const ModelOptions& options)
+void LoadTextures(Model& model, const std::wstring& modelFile, const ModelOptions& options)
 {
+    const fs::path modelDir = fs::path(modelFile).parent_path();
+    const std::vector<fs::path> searchDirs(options.textureDirs.begin(), options.textureDirs.end());
     std::vector<std::string> problems(model.textures.size());
     std::atomic<size_t> next{0};
     const auto work = [&] {
         const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         for (size_t i; (i = next++) < model.textures.size();) {
             try {
-                problems[i] = LoadTexture(model.textures[i], modelFile.parent_path(), options.textureDirs);
+                problems[i] = LoadTexture(model.textures[i], modelDir, searchDirs);
             } catch (const std::exception&) {
                 model.textures[i].image = {};
                 problems[i] = "texture could not be loaded";

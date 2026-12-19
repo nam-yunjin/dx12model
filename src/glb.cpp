@@ -9,7 +9,7 @@ namespace dxm {
 namespace {
 using namespace detail;
 
-uint32_t Read32(const uint8_t* p)
+uint32_t ReadU32(const uint8_t* p)
 {
     uint32_t v;
     std::memcpy(&v, p, 4);
@@ -296,7 +296,7 @@ private:
         const Accessor normals = Access(attributes["NORMAL"], 3), uvs = Access(attributes["TEXCOORD_" + std::to_string(uv.set)], 2);
         const Accessor joints = Access(attributes["JOINTS_0"], 4), weights = Access(attributes["WEIGHTS_0"], 4);
         const bool skinned = !skin.empty() && joints && weights;
-        if (!uvs) ++noUv;
+        if (!uvs && hasMaterial && out_.materials[m].diffuseTexture != kNoTexture) ++noUv; // only worth telling for textured parts
 
         // Parts often share one big vertex buffer, so only vertices that are used get converted.
         const NormalMatrix toWorldNormal(world);
@@ -390,16 +390,16 @@ Result BuildGlb(const void* data, size_t size, Model& out, const ModelOptions& o
     const auto* bytes = static_cast<const uint8_t*>(data);
     const auto fail = [](std::string why, size_t offset) { return Result{false, std::move(why), offset}; };
     if (size < 20 || std::memcmp(bytes, "glTF", 4)) return fail("not a GLB file", 0);
-    if (Read32(bytes + 4) != 2) return fail("only glTF 2.0 is supported", 4);
-    if (Read32(bytes + 8) > size) return fail("file is cut off", size);
-    size = Read32(bytes + 8);
+    if (ReadU32(bytes + 4) != 2) return fail("only glTF 2.0 is supported", 4);
+    if (ReadU32(bytes + 8) > size) return fail("file is cut off", size);
+    size = ReadU32(bytes + 8);
 
     std::string_view text;
     const uint8_t* bin = bytes;
     size_t binSize = 0;
     for (size_t pos = 12; pos <= size && size - pos >= 8;) {
-        const size_t length = Read32(bytes + pos);
-        const uint32_t type = Read32(bytes + pos + 4);
+        const size_t length = ReadU32(bytes + pos);
+        const uint32_t type = ReadU32(bytes + pos + 4);
         if (length > size - pos - 8) return fail("chunk is cut off", pos);
         if (type == 0x4E4F534A && text.empty()) text = {reinterpret_cast<const char*>(bytes + pos + 8), length}; // "JSON"
         if (type == 0x004E4942 && !binSize) { // "BIN\0"
