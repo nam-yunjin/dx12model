@@ -1,5 +1,7 @@
 #include "dx12model/model.h"
 
+#include "dx12model/fbx.h"
+
 #include "mesh_builder.h"
 
 #include <cmath>
@@ -442,14 +444,33 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
     }
 }
 
-fbx::Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& options)
+namespace {
+bool IsGlb(const void* data, size_t size) { return size >= 4 && std::string_view(static_cast<const char*>(data), 4) == "glTF"; }
+}
+
+Result LoadMemory(const void* data, size_t size, Model& out, const ModelOptions& options)
+{
+    out = {};
+    Result r;
+    if (IsGlb(data, size)) {
+        r = BuildGlb(data, size, out, options);
+    } else {
+        Document doc;
+        r = fbx::LoadMemory(data, size, doc);
+        if (r) BuildModel(doc, out, options);
+    }
+    if (r && options.loadTextures) LoadTextures(out, {}, options);
+    return r;
+}
+
+Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& options)
 {
     out = {};
     char magic[4] = {};
     std::ifstream file(path, std::ios::binary);
     file.read(magic, sizeof magic);
-    const bool glb = file && std::string_view(magic, 4) == "glTF";
-    fbx::Result r;
+    const bool glb = file && IsGlb(magic, sizeof magic);
+    Result r;
     if (glb) {
         file.seekg(0, std::ios::end);
         std::vector<char> bytes(size_t(std::streamoff(file.tellg())));

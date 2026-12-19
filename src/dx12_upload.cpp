@@ -105,6 +105,7 @@ D3D12_INPUT_LAYOUT_DESC InputLayout()
 HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const Model& model, GpuModel& out)
 {
     out = {};
+    if (!device || !commandList) return E_INVALIDARG;
     UINT64 total = 0;
     for (const Mesh& m : model.meshes) {
         const UINT64 vb = UINT64(m.vertices.size()) * sizeof(Vertex);

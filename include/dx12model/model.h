@@ -2,10 +2,20 @@
 // the top left, 1 unit = 1 metre. Node transforms are baked into the vertices.
 #pragma once
 
-#include "dx12model/fbx.h"
 #include "dx12model/image.h"
+#include "dx12model/result.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 namespace dxm {
+namespace fbx {
+class Document; // dx12model/fbx.h
+}
+
 struct Vertex {
     float position[3];
     float normal[3];
@@ -14,16 +24,17 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 48, "Vertex must match dxm::dx12::InputLayout()");
 
+// One draw call: a range of Mesh::indices that uses one material.
 struct SubMesh {
     uint32_t indexStart = 0;
     uint32_t indexCount = 0;
-    uint32_t material = 0;
+    uint32_t material = 0; // index into Model::materials, always valid
 };
 
 struct Mesh {
     std::string name;
     std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;
+    std::vector<uint32_t> indices; // triangle list
     std::vector<SubMesh> subMeshes;
     float boundsMin[3] = {}, boundsMax[3] = {};
 };
@@ -31,24 +42,25 @@ struct Mesh {
 constexpr uint32_t kNoTexture = 0xFFFFFFFFu;
 
 struct Texture {
-    std::string path;
-    std::vector<uint8_t> embedded;
-    std::filesystem::path file;
-    Image image;
+    std::string path;              // as stored in the model file, UTF-8
+    std::vector<uint8_t> embedded; // image file stored inside the model; emptied by LoadTextures
+    std::filesystem::path file;    // file the image was read from; empty if embedded or not found
+    Image image;                   // empty() if not loaded
 };
 
 struct Material {
     std::string name;
-    float diffuse[4] = {0.8f, 0.8f, 0.8f, 1.0f};
-    uint32_t diffuseTexture = kNoTexture;
-    float textureTint[4] = {1, 1, 1, 1};
-    bool doubleSided = false;
+    float diffuse[4] = {0.8f, 0.8f, 0.8f, 1.0f}; // colour to use when there is no texture
+    uint32_t diffuseTexture = kNoTexture;        // index into Model::textures
+    float textureTint[4] = {1, 1, 1, 1};         // multiply the texture colour by this
+    bool doubleSided = false;                    // draw without back-face culling
 };
 
+// A part of the file that was skipped or repaired. Loading still succeeds.
 struct Warning {
-    std::string mesh;
+    std::string source; // mesh name or texture path; empty when it concerns the whole file
     std::string message;
-    size_t count = 0;
+    size_t count = 0; // how many times it happened
 };
 
 struct Model {
@@ -59,16 +71,23 @@ struct Model {
 };
 
 struct ModelOptions {
-    double unitsPerMeter = 1.0;
-    bool dropDegenerate = true;
-    bool loadTextures = true;
-    std::vector<std::filesystem::path> textureDirs;
+    double unitsPerMeter = 1.0; // size of the output: 100 gives centimetres
+    bool dropDegenerate = true; // leave out zero-area triangles
+    bool loadTextures = true;   // false: fill Model::textures but leave the images empty
+    std::vector<std::filesystem::path> textureDirs; // extra folders to look for texture files in
 };
 
-fbx::Result BuildGlb(const void* data, size_t size, Model& out, const ModelOptions& options = {});
+// Loads a binary FBX or a GLB file, textures included. On failure `out` is left empty.
+Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& options = {});
+
+// The same for a file that is already in memory. Texture files that are not embedded are looked up
+// relative to the current directory, then in ModelOptions::textureDirs.
+Result LoadMemory(const void* data, size_t size, Model& out, const ModelOptions& options = {});
+
+// The steps Load is made of, for callers that need them one at a time. None of these load textures.
+Result BuildGlb(const void* data, size_t size, Model& out, const ModelOptions& options = {});
 void BuildModel(const fbx::Document& doc, Model& out, const ModelOptions& options = {});
 
+// Decodes the image of every entry in Model::textures. `modelFile` is where relative paths start from.
 void LoadTextures(Model& model, const std::filesystem::path& modelFile, const ModelOptions& options = {});
-
-fbx::Result Load(const std::filesystem::path& path, Model& out, const ModelOptions& options = {});
 }

@@ -44,19 +44,25 @@ in their rest pose. A part that cannot be read is left out and reported in `Mode
 - FBX: binary 7.x only, no ASCII.
 - GLB: no `.gltf` with separate files, no Draco, meshopt or KTX2 compression, no sparse accessors or morph targets.
 
-Link `d3d12.lib`, `ole32.lib` and `windowscodecs.lib`; the last two are part of Windows and decode PNG and JPEG.
+`dxm::LoadMemory(data, size, model)` does the same for a file that is already in memory.
+
+Add `include` to the include path and link `build\dx12model.lib` with `d3d12.lib`, `ole32.lib` and `windowscodecs.lib`;
+the last two are part of Windows and decode PNG and JPEG. Without D3D12, `dx12model/model.h` alone gives the meshes.
 Textures are looked up at the stored path, next to the model, then in `ModelOptions::textureDirs`, also as a converted
 `.dds`. A texture that cannot be loaded becomes a warning and the material colour is used.
 
 ## Build and verify
 
 ```powershell
-build.ps1
+build.ps1                              # build\dx12model.lib and the tools
+test.ps1 model.fbx model.glb           # every test below; models are optional
 build\dxmview.exe model.fbx            # viewer, also for .glb: drag to orbit, wheel to zoom
 build\dxmview.exe model.fbx --textures DIR # also look for texture files in DIR
 build\dxmdump.exe model.fbx --mesh     # converted meshes, warnings, timing
 build\dxmdump.exe model.fbx            # raw node tree
 ```
+
+`test.ps1` runs these, and the mesh and GLB tests once more through `dxm::LoadMemory`:
 
 - Reader: `dxmdump --canon` must match `tests/fbx_ref_dump.py` (Python's zlib) byte for byte.
 - Conversion: `python -I tests\mesh_test.py build\dxmdump.exe model.fbx` runs synthetic edge cases,

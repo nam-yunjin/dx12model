@@ -454,7 +454,7 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
     std::printf("loaded in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    for (const dxm::Warning& w : model.warnings) std::printf("warning: %s: %s (%zu)\n", w.mesh.c_str(), w.message.c_str(), w.count);
+    for (const dxm::Warning& w : model.warnings) std::printf("warning: %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
     if (model.meshes.empty()) {
         std::fputs("the file contains no meshes\n", stderr);
         return 1;

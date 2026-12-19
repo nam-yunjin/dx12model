@@ -1,3 +1,4 @@
+#include "dx12model/fbx.h"
 #include "dx12model/model.h"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <fstream>
 #include <string>
 
 using namespace dxm::fbx;
@@ -120,8 +122,22 @@ void PrintMeshes(const dxm::Model& model, double loadMs)
     for (const dxm::Texture& t : model.textures)
         std::printf("texture      %s: %ux%u, %zu mips, format %d, %s\n", t.path.c_str(), t.image.width, t.image.height, t.image.levels.size(),
                     int(t.image.format), t.image.empty() ? "not loaded" : t.file.empty() ? "embedded" : t.file.filename().u8string().c_str());
-    for (const dxm::Warning& w : model.warnings) std::printf("warning      %s: %s (%zu)\n", w.mesh.c_str(), w.message.c_str(), w.count);
+    for (const dxm::Warning& w : model.warnings) std::printf("warning      %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
     std::printf("load         %.3f ms\n", loadMs);
+}
+
+// With DXM_LOAD_MEMORY set the file goes through dxm::LoadMemory, so the tests can cover that path too.
+dxm::Result LoadModel(const wchar_t* path, dxm::Model& model, const dxm::ModelOptions& options)
+{
+    size_t set = 0; // length of the value, 0 if there is none
+    getenv_s(&set, nullptr, 0, "DXM_LOAD_MEMORY");
+    if (set == 0) return dxm::Load(path, model, options);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return {false, "cannot open file", 0};
+    std::vector<char> bytes(size_t(std::streamoff(file.tellg())));
+    file.seekg(0);
+    if (!file.read(bytes.data(), std::streamsize(bytes.size()))) return {false, "cannot read the file", 0};
+    return dxm::LoadMemory(bytes.data(), bytes.size(), model, options);
 }
 
 void PrintObj(const dxm::Model& model)
@@ -176,7 +192,7 @@ int wmain(int argc, wchar_t** argv)
         double loadMs = 1e30;
         for (int r = 0; r < repeat; ++r) {
             const auto t0 = std::chrono::steady_clock::now();
-            if (const Result res = dxm::Load(argv[1], model, modelOpt); !res) {
+            if (const Result res = LoadModel(argv[1], model, modelOpt); !res) {
                 std::fprintf(stderr, "error at byte %zu: %s\n", res.offset, res.error.c_str());
                 return 1;
             }

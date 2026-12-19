@@ -382,11 +382,11 @@ private:
 };
 }
 
-fbx::Result BuildGlb(const void* data, size_t size, Model& out, const ModelOptions& options)
+Result BuildGlb(const void* data, size_t size, Model& out, const ModelOptions& options)
 {
     out = {};
     const auto* bytes = static_cast<const uint8_t*>(data);
-    const auto fail = [](std::string why, size_t offset) { return fbx::Result{false, std::move(why), offset}; };
+    const auto fail = [](std::string why, size_t offset) { return Result{false, std::move(why), offset}; };
     if (size < 20 || std::memcmp(bytes, "glTF", 4)) return fail("not a GLB file", 0);
     if (Read32(bytes + 4) != 2) return fail("only glTF 2.0 is supported", 4);
     if (Read32(bytes + 8) > size) return fail("file is cut off", size);

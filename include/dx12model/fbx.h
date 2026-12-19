@@ -1,6 +1,8 @@
 // Everything a Document hands out (names, strings, arrays) lives as long as the Document.
 #pragma once
 
+#include "dx12model/result.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +12,8 @@
 #include <vector>
 
 namespace dxm::fbx {
+using dxm::Result;
+
 template <class T>
 struct Span {
     const T* data = nullptr;
@@ -76,14 +80,6 @@ struct LoadStats {
     size_t arrayBytes = 0;
     unsigned threadsUsed = 0;
     double readMs = 0, parseMs = 0, inflateMs = 0;
-};
-
-struct Result {
-    bool ok = true;
-    std::string error;
-    size_t offset = 0;
-
-    explicit operator bool() const { return ok; }
 };
 
 class Document;
