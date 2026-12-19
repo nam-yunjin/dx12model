@@ -2,12 +2,15 @@
 
 #include <charconv>
 #include <cmath>
+#include <iterator>
 
 namespace dxm::detail {
 namespace {
 struct Parser {
     const char* p;
     const char* end;
+    std::vector<Json> values;
+    std::vector<std::pair<std::string, Json>> pairs;
 
     void Space() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p; }
     bool Eat(char c)
@@ -49,8 +52,10 @@ struct Parser {
     {
         while (p < end && *p != '"') {
             if (static_cast<unsigned char>(*p) < 0x20) return false;
-            if (*p != '\\') {
-                out += *p++;
+            if (*p != '\\') { // the plain run up to the next quote or escape, in one go
+                const char* run = p;
+                while (p < end && *p != '"' && *p != '\\' && static_cast<unsigned char>(*p) >= 0x20) ++p;
+                out.append(run, p);
                 continue;
             }
             if (++p == end) return false;
@@ -85,22 +90,32 @@ struct Parser {
     {
         Space();
         if (p == end || depth > 64) return false;
+        // The children of an array or object are gathered on one shared stack and moved over when the closing
+        // bracket shows how many there are, so that no array is copied again and again as it grows.
         if (Eat('{')) {
             v.type = Json::Object;
             if (Eat('}')) return true;
+            const size_t first = pairs.size();
             do {
-                v.members.emplace_back();
-                if (!Eat('"') || !Text(v.members.back().first) || !Eat(':') || !Value(v.members.back().second, depth + 1)) return false;
+                std::pair<std::string, Json> member;
+                if (!Eat('"') || !Text(member.first) || !Eat(':') || !Value(member.second, depth + 1)) return false;
+                pairs.push_back(std::move(member));
             } while (Eat(','));
+            v.members.assign(std::make_move_iterator(pairs.begin() + std::ptrdiff_t(first)), std::make_move_iterator(pairs.end()));
+            pairs.resize(first);
             return Eat('}');
         }
         if (Eat('[')) {
             v.type = Json::Array;
             if (Eat(']')) return true;
+            const size_t first = values.size();
             do {
-                v.items.emplace_back();
-                if (!Value(v.items.back(), depth + 1)) return false;
+                Json item;
+                if (!Value(item, depth + 1)) return false;
+                values.push_back(std::move(item));
             } while (Eat(','));
+            v.items.assign(std::make_move_iterator(values.begin() + std::ptrdiff_t(first)), std::make_move_iterator(values.end()));
+            values.resize(first);
             return Eat(']');
         }
         if (Eat('"')) {
@@ -132,7 +147,7 @@ const Json kNull;
 bool Json::Parse(std::string_view text, Json& out)
 {
     out = {};
-    Parser parser{text.data(), text.data() + text.size()};
+    Parser parser{text.data(), text.data() + text.size(), {}, {}};
     if (!parser.Value(out, 0)) return false;
     parser.Space();
     return parser.p == parser.end;

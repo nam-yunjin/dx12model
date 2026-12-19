@@ -761,12 +761,15 @@ public:
 
 #include <charconv>
 #include <cmath>
+#include <iterator>
 
 namespace dxm::detail {
 namespace {
 struct Parser {
     const char* p;
     const char* end;
+    std::vector<Json> values;
+    std::vector<std::pair<std::string, Json>> pairs;
 
     void Space() { while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p; }
     bool Eat(char c)
@@ -808,8 +811,10 @@ struct Parser {
     {
         while (p < end && *p != '"') {
             if (static_cast<unsigned char>(*p) < 0x20) return false;
-            if (*p != '\\') {
-                out += *p++;
+            if (*p != '\\') { // the plain run up to the next quote or escape, in one go
+                const char* run = p;
+                while (p < end && *p != '"' && *p != '\\' && static_cast<unsigned char>(*p) >= 0x20) ++p;
+                out.append(run, p);
                 continue;
             }
             if (++p == end) return false;
@@ -844,22 +849,32 @@ struct Parser {
     {
         Space();
         if (p == end || depth > 64) return false;
+        // The children of an array or object are gathered on one shared stack and moved over when the closing
+        // bracket shows how many there are, so that no array is copied again and again as it grows.
         if (Eat('{')) {
             v.type = Json::Object;
             if (Eat('}')) return true;
+            const size_t first = pairs.size();
             do {
-                v.members.emplace_back();
-                if (!Eat('"') || !Text(v.members.back().first) || !Eat(':') || !Value(v.members.back().second, depth + 1)) return false;
+                std::pair<std::string, Json> member;
+                if (!Eat('"') || !Text(member.first) || !Eat(':') || !Value(member.second, depth + 1)) return false;
+                pairs.push_back(std::move(member));
             } while (Eat(','));
+            v.members.assign(std::make_move_iterator(pairs.begin() + std::ptrdiff_t(first)), std::make_move_iterator(pairs.end()));
+            pairs.resize(first);
             return Eat('}');
         }
         if (Eat('[')) {
             v.type = Json::Array;
             if (Eat(']')) return true;
+            const size_t first = values.size();
             do {
-                v.items.emplace_back();
-                if (!Value(v.items.back(), depth + 1)) return false;
+                Json item;
+                if (!Value(item, depth + 1)) return false;
+                values.push_back(std::move(item));
             } while (Eat(','));
+            v.items.assign(std::make_move_iterator(values.begin() + std::ptrdiff_t(first)), std::make_move_iterator(values.end()));
+            values.resize(first);
             return Eat(']');
         }
         if (Eat('"')) {
@@ -891,7 +906,7 @@ const Json kNull;
 bool Json::Parse(std::string_view text, Json& out)
 {
     out = {};
-    Parser parser{text.data(), text.data() + text.size()};
+    Parser parser{text.data(), text.data() + text.size(), {}, {}};
     if (!parser.Value(out, 0)) return false;
     parser.Space();
     return parser.p == parser.end;
@@ -916,6 +931,7 @@ size_t Json::AsIndex(size_t fallback) const
 
 #include "dx12model/model.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace dxm::detail {
@@ -1001,14 +1017,32 @@ struct Corner {
     double u, v;
 };
 
+// A corner as it is kept until the mesh is assembled: the normal already of unit length and as the vertex
+// will hold it. A third smaller than Corner, and a large mesh has millions.
+struct PackedCorner {
+    uint32_t point;
+    float normal[3];
+    double u, v;
+};
+
 struct TriangleList {
     std::vector<V3> points;
-    std::vector<Corner> corners;
+    std::vector<PackedCorner> corners;
     std::vector<uint32_t> slots;
     std::vector<Influence> influences; // one per point, or empty for a mesh that does not bend
     size_t badNormals = 0, degenerate = 0;
     bool mirroredLater = false; // the mesh is drawn through a mirror, so a triangle faces the other way than its order says
 
+    // Room for that many more triangles, so that the arrays are not copied again and again as they grow.
+    // Called once per part of a mesh, so it at least doubles what is there.
+    void Reserve(size_t triangles)
+    {
+        const size_t need = slots.size() + triangles;
+        if (need <= slots.capacity()) return;
+        const size_t room = std::max(need, slots.capacity() * 2);
+        corners.reserve(room * 3);
+        slots.reserve(room);
+    }
     void Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate);
 };
 
@@ -1031,46 +1065,61 @@ private:
 
 namespace dxm::detail {
 namespace {
-struct Key {
-    uint32_t point;
-    float n[3];
-    float uv[2];
-    uint32_t mirrored; // corners with mirrored UVs must not share a tangent
-};
-static_assert(sizeof(Key) == 28, "Key is compared as raw bytes and must have no padding");
+// + 0.0f turns -0 into +0 so equal values also have equal bytes
+uint32_t Bits(float f)
+{
+    f += 0.0f;
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
 
+// Finds the vertex of a corner, or makes a new one. Two corners share a vertex when they are at the same
+// point with the same normal and UV, compared as the floats a vertex holds, and their UVs are not mirrored
+// against each other (such corners must not share a tangent). A vertex is remembered by the first corner
+// that asked for it, so nothing is stored twice.
 class VertexTable {
 public:
-    explicit VertexTable(size_t corners)
+    VertexTable(const std::vector<PackedCorner>& corners) : corners_(corners)
     {
         size_t cap = 16;
-        while (cap < corners * 2) cap *= 2;
-        slots_.assign(cap, UINT32_MAX);
-        keys_.reserve(corners / 2);
+        while (cap < corners.size() + corners.size() / 2) cap *= 2;
+        slots_.assign(cap, {UINT32_MAX, 0});
     }
-    uint32_t Find(const Key& k, bool& isNew)
+    uint32_t Find(uint32_t corner, bool mirrored)
     {
-        uint32_t words[7];
-        std::memcpy(words, &k, sizeof k);
+        const PackedCorner& c = corners_[corner];
+        const uint32_t words[7] = {c.point, Bits(c.normal[0]), Bits(c.normal[1]), Bits(c.normal[2]), Bits(float(c.u)), Bits(float(c.v)), mirrored ? 1u : 0u};
         uint64_t h = 0;
         for (uint32_t w : words) h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+        const uint32_t tag = uint32_t(h >> 32);
         for (size_t i = size_t(h) & (slots_.size() - 1);; i = (i + 1) & (slots_.size() - 1)) {
-            if (slots_[i] == UINT32_MAX) {
-                slots_[i] = uint32_t(keys_.size());
-                keys_.push_back(k);
-                isNew = true;
-                return slots_[i];
+            Slot& slot = slots_[i];
+            if (slot.vertex == UINT32_MAX) {
+                slot = {uint32_t(first.size()), tag};
+                first.push_back(corner | (mirrored ? kMirrored : 0u));
+                return slot.vertex;
             }
-            if (std::memcmp(&keys_[slots_[i]], &k, sizeof k) == 0) {
-                isNew = false;
-                return slots_[i];
-            }
+            // The corner itself is somewhere else in memory, and going there is what takes the time. The tag
+            // tells nearly every time that it is a different vertex without looking.
+            if (slot.tag != tag) continue;
+            const uint32_t other = first[slot.vertex];
+            const PackedCorner& o = corners_[other & ~kMirrored];
+            if (o.point == c.point && ((other & kMirrored) != 0) == mirrored && Bits(o.normal[0]) == words[1] && Bits(o.normal[1]) == words[2] &&
+                Bits(o.normal[2]) == words[3] && Bits(float(o.u)) == words[4] && Bits(float(o.v)) == words[5])
+                return slot.vertex;
         }
     }
 
+    static constexpr uint32_t kMirrored = 0x80000000u; // more than two thousand million corners do not fit anyway
+    std::vector<uint32_t> first;                       // per vertex, the corner it was made for
+
 private:
-    std::vector<uint32_t> slots_;
-    std::vector<Key> keys_;
+    struct Slot {
+        uint32_t vertex, tag;
+    };
+    const std::vector<PackedCorner>& corners_;
+    std::vector<Slot> slots_;
 };
 }
 
@@ -1145,7 +1194,8 @@ void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWin
             k->normal = fn;
             ++badNormals;
         }
-    corners.insert(corners.end(), {a, b, c});
+    for (const Corner* k : {&a, &b, &c}) // + 0.0f turns -0 into +0 so equal values also have equal bytes
+        corners.push_back({k->point, {float(k->normal.x) + 0.0f, float(k->normal.y) + 0.0f, float(k->normal.z) + 0.0f}, k->u, k->v});
     slots.push_back(slot);
 }
 
@@ -1153,7 +1203,7 @@ void MeshAssembler::Add(const std::string& name, const TriangleList& list, const
 {
     if (list.slots.empty()) return;
     const std::vector<V3>& points = list.points;
-    const std::vector<Corner>& corners = list.corners;
+    const std::vector<PackedCorner>& corners = list.corners;
     const std::vector<uint32_t>& slots = list.slots;
     const uint32_t fallback = materials.empty() ? DefaultMaterial() : 0;
     out_.meshes.emplace_back();
@@ -1168,36 +1218,54 @@ void MeshAssembler::Add(const std::string& name, const TriangleList& list, const
         if (start[s + 1] > start[s])
             mesh.subMeshes.push_back({start[s] * 3, (start[s + 1] - start[s]) * 3, materials.empty() ? fallback : materials[s]});
 
-    VertexTable table(corners.size());
-    std::vector<V3> tangents;
-    mesh.indices.resize(triCount * 3);
-    for (size_t t = 0; t < triCount; ++t) {
-        const Corner* c = &corners[t * 3];
+    // What a triangle says about the tangent of its corners, from how its UVs lie on it.
+    struct Flow {
+        V3 tangent, bitangent;
+        double uvArea;
+    };
+    const auto flow = [&](size_t t) {
+        const PackedCorner* c = &corners[t * 3];
         const V3 e1 = points[c[1].point] - points[c[0].point], e2 = points[c[2].point] - points[c[0].point];
         const double du1 = c[1].u - c[0].u, dv1 = c[1].v - c[0].v, du2 = c[2].u - c[0].u, dv2 = c[2].v - c[0].v;
-        const double uvArea = du1 * dv2 - du2 * dv1;
-        const V3 tangent = (e1 * dv2 - e2 * dv1) * (uvArea < 0 ? -1.0 : 1.0);
+        const double uvArea = du1 * dv2 - du2 * dv1, sign = uvArea < 0 ? -1.0 : 1.0;
+        return Flow{(e1 * dv2 - e2 * dv1) * sign, (e2 * du1 - e1 * du2) * sign, uvArea};
+    };
+
+    // First which corners share a vertex. Only then is it known how many vertices there are, and the arrays
+    // can be made at their final size instead of growing.
+    mesh.indices.resize(triCount * 3);
+    std::vector<uint32_t> first;
+    {
+        VertexTable table(corners);
+        std::vector<uint32_t> next = start;
+        for (size_t t = 0; t < triCount; ++t) {
+            const bool mirrored = flow(t).uvArea < 0;
+            const uint32_t dst = next[slots[t]]++ * 3;
+            for (uint32_t k = 0; k < 3; ++k) mesh.indices[dst + k] = table.Find(uint32_t(t * 3 + k), mirrored);
+        }
+        first = std::move(table.first);
+    }
+
+    mesh.vertices.resize(first.size());
+    if (!list.influences.empty()) mesh.influences.reserve(first.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        const PackedCorner& c = corners[first[i] & ~VertexTable::kMirrored];
+        const V3& p = points[c.point];
+        mesh.vertices[i] = {{float(p.x), float(p.y), float(p.z)}, {c.normal[0], c.normal[1], c.normal[2]}, {0, 0, 0, 0}, {float(c.u) + 0.0f, float(c.v) + 0.0f}};
+        if (c.point < list.influences.size()) mesh.influences.push_back(list.influences[c.point]);
+    }
+    first = {};
+
+    std::vector<V3> tangents(mesh.vertices.size());
+    for (size_t t = 0; t < triCount; ++t) {
         const uint32_t dst = start[slots[t]]++ * 3;
+        const Flow f = flow(t);
+        if (f.uvArea == 0) continue;
         for (uint32_t k = 0; k < 3; ++k) {
-            const V3& n = c[k].normal;
-            // + 0.0f turns -0 into +0 so equal values also have equal bytes
-            const Key key{c[k].point, {float(n.x) + 0.0f, float(n.y) + 0.0f, float(n.z) + 0.0f},
-                          {float(c[k].u) + 0.0f, float(c[k].v) + 0.0f}, uvArea < 0 ? 1u : 0u};
-            bool isNew;
-            const uint32_t index = table.Find(key, isNew);
-            if (isNew) {
-                const V3& p = points[key.point];
-                mesh.vertices.push_back({{float(p.x), float(p.y), float(p.z)}, {key.n[0], key.n[1], key.n[2]},
-                                         {0, 0, 0, 0}, {key.uv[0], key.uv[1]}});
-                tangents.push_back({});
-                if (key.point < list.influences.size()) mesh.influences.push_back(list.influences[key.point]);
-            }
-            if (uvArea != 0) {
-                tangents[index] = tangents[index] + tangent;
-                const V3 b = (e2 * du1 - e1 * du2) * (uvArea < 0 ? -1.0 : 1.0);
-                if (mesh.vertices[index].tangent[3] == 0) mesh.vertices[index].tangent[3] = Dot(Cross(n, tangent), b) < 0 ? -1.0f : 1.0f;
-            }
-            mesh.indices[dst + k] = index;
+            const uint32_t index = mesh.indices[dst + k];
+            Vertex& v = mesh.vertices[index];
+            tangents[index] = tangents[index] + f.tangent;
+            if (v.tangent[3] == 0) v.tangent[3] = Dot(Cross({v.normal[0], v.normal[1], v.normal[2]}, f.tangent), f.bitangent) < 0 ? -1.0f : 1.0f;
         }
     }
 
@@ -1765,16 +1833,25 @@ struct Channel {
     double Time(size_t key) const { return times.Get(key, 0); }
     double Value(size_t key, size_t c) const { return values.Get(mode == Cubic ? key * 3 + 1 : key, c); }
 
-    // `out` has `width` numbers. A rotation comes out normalised.
-    void At(double time, double* out) const
+    // `out` has `width` numbers. A rotation comes out normalised. `hint` is where the last call found the time:
+    // asked for times in rising order, the key is the same one or the one after, and no search is needed.
+    void At(double time, double* out, size_t& hint) const
     {
         const size_t n = Keys();
         size_t next = 0; // first key later than `time`
-        for (size_t lo = 0, hi = n; lo < hi;) {
-            const size_t mid = (lo + hi) / 2;
-            if (Time(mid) <= time) next = lo = mid + 1;
-            else next = hi = mid;
+        const auto isNext = [&](size_t k) { return k <= n && (k == 0 || Time(k - 1) <= time) && (k == n || Time(k) > time); };
+        if (isNext(hint)) {
+            next = hint;
+        } else if (isNext(hint + 1)) {
+            next = hint + 1;
+        } else {
+            for (size_t lo = 0, hi = n; lo < hi;) {
+                const size_t mid = (lo + hi) / 2;
+                if (Time(mid) <= time) next = lo = mid + 1;
+                else next = hi = mid;
+            }
         }
+        hint = next;
         const size_t a = next ? next - 1 : 0, b = std::min(next, n - 1);
         const double span = Time(b) - Time(a);
         const double f = next == 0 || a == b || !(span > 0) || mode == Step ? 0 : std::min(std::max((time - Time(a)) / span, 0.0), 1.0);
@@ -2131,16 +2208,19 @@ private:
                 const double rest[3][4] = {{t[size_t(0)].AsDouble(0), t[1].AsDouble(0), t[2].AsDouble(0), 0},
                                            {q[size_t(0)].AsDouble(0), q[1].AsDouble(0), q[2].AsDouble(0), q[3].AsDouble(1)},
                                            {s[size_t(0)].AsDouble(1), s[1].AsDouble(1), s[2].AsDouble(1), 0}};
+                size_t hints[3] = {};
                 const auto valuesAt = [&](double time, double v[3][4]) {
                     for (int what = 0; what < 3; ++what) {
-                        if (a.has[what]) a.channels[what].At(time, v[what]);
+                        if (a.has[what]) a.channels[what].At(time, v[what], hints[what]);
                         else std::copy(rest[what], rest[what] + 4, v[what]);
                     }
                 };
                 // A track joins its keys with straight lines. Where the file wants a jump, a curve or a far
                 // turn, keys in between make the straight lines follow it.
                 times.clear();
+                size_t runs[4] = {};
                 for (int what = 0; what < 3 && times.size() <= budget; ++what) {
+                    runs[what + 1] = times.size();
                     if (!a.has[what]) continue;
                     const Channel& c = a.channels[what];
                     for (size_t k = 0; k < c.Keys() && times.size() <= budget; ++k) {
@@ -2160,8 +2240,18 @@ private:
                         }
                         for (size_t i = 1; i < steps; ++i) times.push_back(c.Time(k) + (next - c.Time(k)) * double(i) / double(steps));
                     }
+                    runs[what + 1] = times.size();
                 }
-                std::sort(times.begin(), times.end());
+                // Each channel gave its times in rising order already, so the three lists only need merging.
+                const auto at = [&](size_t i) { return times.begin() + std::ptrdiff_t(i); };
+                bool rising = true;
+                for (int what = 0; what < 3; ++what) rising = rising && std::is_sorted(at(runs[what]), at(runs[what + 1]));
+                if (rising) {
+                    std::inplace_merge(at(0), at(runs[1]), at(runs[2]));
+                    std::inplace_merge(at(0), at(runs[2]), at(runs[3]));
+                } else {
+                    std::sort(times.begin(), times.end());
+                }
                 times.erase(std::unique(times.begin(), times.end()), times.end());
                 if (times.size() > budget) {
                     Warn(animation.name, "animation has too many keys, the rest is left out");
@@ -2242,6 +2332,7 @@ private:
         const size_t count = indices ? indices.count : positions.count;
         const size_t triangles = mode == 4 ? count / 3 : count < 3 ? 0 : count - 2;
         size_t badIndex = 0;
+        list.Reserve(triangles);
         for (size_t t = 0; t < triangles; ++t) {
             size_t v[3] = {t * 3, t * 3 + 1, t * 3 + 2};
             if (mode == 5) {
@@ -2680,7 +2771,10 @@ struct MeshBuilder {
             if (const Property* p = ChildProp(doc, *e, "Materials")) matIds = p->AsInt32s();
         }
 
-        list.corners.reserve(poly.size * 3 / 2);
+        size_t triangles = 0; // a polygon of n corners becomes n - 2 triangles
+        for (size_t i = 0, n = 0; i < poly.size; ++i)
+            if (++n, poly[i] < 0) triangles += n > 2 ? n - 2 : 0, n = 0;
+        list.Reserve(triangles);
         size_t badPoly = 0, badUv = 0, fanned = 0, badMat = 0;
 
         std::vector<Corner> face;

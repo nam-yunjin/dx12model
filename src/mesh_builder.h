@@ -2,6 +2,7 @@
 
 #include "dx12model/model.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace dxm::detail {
@@ -87,14 +88,32 @@ struct Corner {
     double u, v;
 };
 
+// A corner as it is kept until the mesh is assembled: the normal already of unit length and as the vertex
+// will hold it. A third smaller than Corner, and a large mesh has millions.
+struct PackedCorner {
+    uint32_t point;
+    float normal[3];
+    double u, v;
+};
+
 struct TriangleList {
     std::vector<V3> points;
-    std::vector<Corner> corners;
+    std::vector<PackedCorner> corners;
     std::vector<uint32_t> slots;
     std::vector<Influence> influences; // one per point, or empty for a mesh that does not bend
     size_t badNormals = 0, degenerate = 0;
     bool mirroredLater = false; // the mesh is drawn through a mirror, so a triangle faces the other way than its order says
 
+    // Room for that many more triangles, so that the arrays are not copied again and again as they grow.
+    // Called once per part of a mesh, so it at least doubles what is there.
+    void Reserve(size_t triangles)
+    {
+        const size_t need = slots.size() + triangles;
+        if (need <= slots.capacity()) return;
+        const size_t room = std::max(need, slots.capacity() * 2);
+        corners.reserve(room * 3);
+        slots.reserve(room);
+    }
     void Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate);
 };
 

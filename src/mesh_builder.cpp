@@ -6,46 +6,61 @@
 
 namespace dxm::detail {
 namespace {
-struct Key {
-    uint32_t point;
-    float n[3];
-    float uv[2];
-    uint32_t mirrored; // corners with mirrored UVs must not share a tangent
-};
-static_assert(sizeof(Key) == 28, "Key is compared as raw bytes and must have no padding");
+// + 0.0f turns -0 into +0 so equal values also have equal bytes
+uint32_t Bits(float f)
+{
+    f += 0.0f;
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
 
+// Finds the vertex of a corner, or makes a new one. Two corners share a vertex when they are at the same
+// point with the same normal and UV, compared as the floats a vertex holds, and their UVs are not mirrored
+// against each other (such corners must not share a tangent). A vertex is remembered by the first corner
+// that asked for it, so nothing is stored twice.
 class VertexTable {
 public:
-    explicit VertexTable(size_t corners)
+    VertexTable(const std::vector<PackedCorner>& corners) : corners_(corners)
     {
         size_t cap = 16;
-        while (cap < corners * 2) cap *= 2;
-        slots_.assign(cap, UINT32_MAX);
-        keys_.reserve(corners / 2);
+        while (cap < corners.size() + corners.size() / 2) cap *= 2;
+        slots_.assign(cap, {UINT32_MAX, 0});
     }
-    uint32_t Find(const Key& k, bool& isNew)
+    uint32_t Find(uint32_t corner, bool mirrored)
     {
-        uint32_t words[7];
-        std::memcpy(words, &k, sizeof k);
+        const PackedCorner& c = corners_[corner];
+        const uint32_t words[7] = {c.point, Bits(c.normal[0]), Bits(c.normal[1]), Bits(c.normal[2]), Bits(float(c.u)), Bits(float(c.v)), mirrored ? 1u : 0u};
         uint64_t h = 0;
         for (uint32_t w : words) h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+        const uint32_t tag = uint32_t(h >> 32);
         for (size_t i = size_t(h) & (slots_.size() - 1);; i = (i + 1) & (slots_.size() - 1)) {
-            if (slots_[i] == UINT32_MAX) {
-                slots_[i] = uint32_t(keys_.size());
-                keys_.push_back(k);
-                isNew = true;
-                return slots_[i];
+            Slot& slot = slots_[i];
+            if (slot.vertex == UINT32_MAX) {
+                slot = {uint32_t(first.size()), tag};
+                first.push_back(corner | (mirrored ? kMirrored : 0u));
+                return slot.vertex;
             }
-            if (std::memcmp(&keys_[slots_[i]], &k, sizeof k) == 0) {
-                isNew = false;
-                return slots_[i];
-            }
+            // The corner itself is somewhere else in memory, and going there is what takes the time. The tag
+            // tells nearly every time that it is a different vertex without looking.
+            if (slot.tag != tag) continue;
+            const uint32_t other = first[slot.vertex];
+            const PackedCorner& o = corners_[other & ~kMirrored];
+            if (o.point == c.point && ((other & kMirrored) != 0) == mirrored && Bits(o.normal[0]) == words[1] && Bits(o.normal[1]) == words[2] &&
+                Bits(o.normal[2]) == words[3] && Bits(float(o.u)) == words[4] && Bits(float(o.v)) == words[5])
+                return slot.vertex;
         }
     }
 
+    static constexpr uint32_t kMirrored = 0x80000000u; // more than two thousand million corners do not fit anyway
+    std::vector<uint32_t> first;                       // per vertex, the corner it was made for
+
 private:
-    std::vector<uint32_t> slots_;
-    std::vector<Key> keys_;
+    struct Slot {
+        uint32_t vertex, tag;
+    };
+    const std::vector<PackedCorner>& corners_;
+    std::vector<Slot> slots_;
 };
 }
 
@@ -120,7 +135,8 @@ void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWin
             k->normal = fn;
             ++badNormals;
         }
-    corners.insert(corners.end(), {a, b, c});
+    for (const Corner* k : {&a, &b, &c}) // + 0.0f turns -0 into +0 so equal values also have equal bytes
+        corners.push_back({k->point, {float(k->normal.x) + 0.0f, float(k->normal.y) + 0.0f, float(k->normal.z) + 0.0f}, k->u, k->v});
     slots.push_back(slot);
 }
 
@@ -128,7 +144,7 @@ void MeshAssembler::Add(const std::string& name, const TriangleList& list, const
 {
     if (list.slots.empty()) return;
     const std::vector<V3>& points = list.points;
-    const std::vector<Corner>& corners = list.corners;
+    const std::vector<PackedCorner>& corners = list.corners;
     const std::vector<uint32_t>& slots = list.slots;
     const uint32_t fallback = materials.empty() ? DefaultMaterial() : 0;
     out_.meshes.emplace_back();
@@ -143,36 +159,54 @@ void MeshAssembler::Add(const std::string& name, const TriangleList& list, const
         if (start[s + 1] > start[s])
             mesh.subMeshes.push_back({start[s] * 3, (start[s + 1] - start[s]) * 3, materials.empty() ? fallback : materials[s]});
 
-    VertexTable table(corners.size());
-    std::vector<V3> tangents;
-    mesh.indices.resize(triCount * 3);
-    for (size_t t = 0; t < triCount; ++t) {
-        const Corner* c = &corners[t * 3];
+    // What a triangle says about the tangent of its corners, from how its UVs lie on it.
+    struct Flow {
+        V3 tangent, bitangent;
+        double uvArea;
+    };
+    const auto flow = [&](size_t t) {
+        const PackedCorner* c = &corners[t * 3];
         const V3 e1 = points[c[1].point] - points[c[0].point], e2 = points[c[2].point] - points[c[0].point];
         const double du1 = c[1].u - c[0].u, dv1 = c[1].v - c[0].v, du2 = c[2].u - c[0].u, dv2 = c[2].v - c[0].v;
-        const double uvArea = du1 * dv2 - du2 * dv1;
-        const V3 tangent = (e1 * dv2 - e2 * dv1) * (uvArea < 0 ? -1.0 : 1.0);
+        const double uvArea = du1 * dv2 - du2 * dv1, sign = uvArea < 0 ? -1.0 : 1.0;
+        return Flow{(e1 * dv2 - e2 * dv1) * sign, (e2 * du1 - e1 * du2) * sign, uvArea};
+    };
+
+    // First which corners share a vertex. Only then is it known how many vertices there are, and the arrays
+    // can be made at their final size instead of growing.
+    mesh.indices.resize(triCount * 3);
+    std::vector<uint32_t> first;
+    {
+        VertexTable table(corners);
+        std::vector<uint32_t> next = start;
+        for (size_t t = 0; t < triCount; ++t) {
+            const bool mirrored = flow(t).uvArea < 0;
+            const uint32_t dst = next[slots[t]]++ * 3;
+            for (uint32_t k = 0; k < 3; ++k) mesh.indices[dst + k] = table.Find(uint32_t(t * 3 + k), mirrored);
+        }
+        first = std::move(table.first);
+    }
+
+    mesh.vertices.resize(first.size());
+    if (!list.influences.empty()) mesh.influences.reserve(first.size());
+    for (size_t i = 0; i < first.size(); ++i) {
+        const PackedCorner& c = corners[first[i] & ~VertexTable::kMirrored];
+        const V3& p = points[c.point];
+        mesh.vertices[i] = {{float(p.x), float(p.y), float(p.z)}, {c.normal[0], c.normal[1], c.normal[2]}, {0, 0, 0, 0}, {float(c.u) + 0.0f, float(c.v) + 0.0f}};
+        if (c.point < list.influences.size()) mesh.influences.push_back(list.influences[c.point]);
+    }
+    first = {};
+
+    std::vector<V3> tangents(mesh.vertices.size());
+    for (size_t t = 0; t < triCount; ++t) {
         const uint32_t dst = start[slots[t]]++ * 3;
+        const Flow f = flow(t);
+        if (f.uvArea == 0) continue;
         for (uint32_t k = 0; k < 3; ++k) {
-            const V3& n = c[k].normal;
-            // + 0.0f turns -0 into +0 so equal values also have equal bytes
-            const Key key{c[k].point, {float(n.x) + 0.0f, float(n.y) + 0.0f, float(n.z) + 0.0f},
-                          {float(c[k].u) + 0.0f, float(c[k].v) + 0.0f}, uvArea < 0 ? 1u : 0u};
-            bool isNew;
-            const uint32_t index = table.Find(key, isNew);
-            if (isNew) {
-                const V3& p = points[key.point];
-                mesh.vertices.push_back({{float(p.x), float(p.y), float(p.z)}, {key.n[0], key.n[1], key.n[2]},
-                                         {0, 0, 0, 0}, {key.uv[0], key.uv[1]}});
-                tangents.push_back({});
-                if (key.point < list.influences.size()) mesh.influences.push_back(list.influences[key.point]);
-            }
-            if (uvArea != 0) {
-                tangents[index] = tangents[index] + tangent;
-                const V3 b = (e2 * du1 - e1 * du2) * (uvArea < 0 ? -1.0 : 1.0);
-                if (mesh.vertices[index].tangent[3] == 0) mesh.vertices[index].tangent[3] = Dot(Cross(n, tangent), b) < 0 ? -1.0f : 1.0f;
-            }
-            mesh.indices[dst + k] = index;
+            const uint32_t index = mesh.indices[dst + k];
+            Vertex& v = mesh.vertices[index];
+            tangents[index] = tangents[index] + f.tangent;
+            if (v.tangent[3] == 0) v.tangent[3] = Dot(Cross({v.normal[0], v.normal[1], v.normal[2]}, f.tangent), f.bitangent) < 0 ? -1.0f : 1.0f;
         }
     }
 

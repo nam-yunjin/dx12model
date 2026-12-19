@@ -89,16 +89,25 @@ struct Channel {
     double Time(size_t key) const { return times.Get(key, 0); }
     double Value(size_t key, size_t c) const { return values.Get(mode == Cubic ? key * 3 + 1 : key, c); }
 
-    // `out` has `width` numbers. A rotation comes out normalised.
-    void At(double time, double* out) const
+    // `out` has `width` numbers. A rotation comes out normalised. `hint` is where the last call found the time:
+    // asked for times in rising order, the key is the same one or the one after, and no search is needed.
+    void At(double time, double* out, size_t& hint) const
     {
         const size_t n = Keys();
         size_t next = 0; // first key later than `time`
-        for (size_t lo = 0, hi = n; lo < hi;) {
-            const size_t mid = (lo + hi) / 2;
-            if (Time(mid) <= time) next = lo = mid + 1;
-            else next = hi = mid;
+        const auto isNext = [&](size_t k) { return k <= n && (k == 0 || Time(k - 1) <= time) && (k == n || Time(k) > time); };
+        if (isNext(hint)) {
+            next = hint;
+        } else if (isNext(hint + 1)) {
+            next = hint + 1;
+        } else {
+            for (size_t lo = 0, hi = n; lo < hi;) {
+                const size_t mid = (lo + hi) / 2;
+                if (Time(mid) <= time) next = lo = mid + 1;
+                else next = hi = mid;
+            }
         }
+        hint = next;
         const size_t a = next ? next - 1 : 0, b = std::min(next, n - 1);
         const double span = Time(b) - Time(a);
         const double f = next == 0 || a == b || !(span > 0) || mode == Step ? 0 : std::min(std::max((time - Time(a)) / span, 0.0), 1.0);
@@ -455,16 +464,19 @@ private:
                 const double rest[3][4] = {{t[size_t(0)].AsDouble(0), t[1].AsDouble(0), t[2].AsDouble(0), 0},
                                            {q[size_t(0)].AsDouble(0), q[1].AsDouble(0), q[2].AsDouble(0), q[3].AsDouble(1)},
                                            {s[size_t(0)].AsDouble(1), s[1].AsDouble(1), s[2].AsDouble(1), 0}};
+                size_t hints[3] = {};
                 const auto valuesAt = [&](double time, double v[3][4]) {
                     for (int what = 0; what < 3; ++what) {
-                        if (a.has[what]) a.channels[what].At(time, v[what]);
+                        if (a.has[what]) a.channels[what].At(time, v[what], hints[what]);
                         else std::copy(rest[what], rest[what] + 4, v[what]);
                     }
                 };
                 // A track joins its keys with straight lines. Where the file wants a jump, a curve or a far
                 // turn, keys in between make the straight lines follow it.
                 times.clear();
+                size_t runs[4] = {};
                 for (int what = 0; what < 3 && times.size() <= budget; ++what) {
+                    runs[what + 1] = times.size();
                     if (!a.has[what]) continue;
                     const Channel& c = a.channels[what];
                     for (size_t k = 0; k < c.Keys() && times.size() <= budget; ++k) {
@@ -484,8 +496,18 @@ private:
                         }
                         for (size_t i = 1; i < steps; ++i) times.push_back(c.Time(k) + (next - c.Time(k)) * double(i) / double(steps));
                     }
+                    runs[what + 1] = times.size();
                 }
-                std::sort(times.begin(), times.end());
+                // Each channel gave its times in rising order already, so the three lists only need merging.
+                const auto at = [&](size_t i) { return times.begin() + std::ptrdiff_t(i); };
+                bool rising = true;
+                for (int what = 0; what < 3; ++what) rising = rising && std::is_sorted(at(runs[what]), at(runs[what + 1]));
+                if (rising) {
+                    std::inplace_merge(at(0), at(runs[1]), at(runs[2]));
+                    std::inplace_merge(at(0), at(runs[2]), at(runs[3]));
+                } else {
+                    std::sort(times.begin(), times.end());
+                }
                 times.erase(std::unique(times.begin(), times.end()), times.end());
                 if (times.size() > budget) {
                     Warn(animation.name, "animation has too many keys, the rest is left out");
@@ -566,6 +588,7 @@ private:
         const size_t count = indices ? indices.count : positions.count;
         const size_t triangles = mode == 4 ? count / 3 : count < 3 ? 0 : count - 2;
         size_t badIndex = 0;
+        list.Reserve(triangles);
         for (size_t t = 0; t < triangles; ++t) {
             size_t v[3] = {t * 3, t * 3 + 1, t * 3 + 2};
             if (mode == 5) {

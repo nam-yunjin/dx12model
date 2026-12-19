@@ -324,7 +324,10 @@ struct MeshBuilder {
             if (const Property* p = ChildProp(doc, *e, "Materials")) matIds = p->AsInt32s();
         }
 
-        list.corners.reserve(poly.size * 3 / 2);
+        size_t triangles = 0; // a polygon of n corners becomes n - 2 triangles
+        for (size_t i = 0, n = 0; i < poly.size; ++i)
+            if (++n, poly[i] < 0) triangles += n > 2 ? n - 2 : 0, n = 0;
+        list.Reserve(triangles);
         size_t badPoly = 0, badUv = 0, fanned = 0, badMat = 0;
 
         std::vector<Corner> face;
