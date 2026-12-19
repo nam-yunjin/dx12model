@@ -47,6 +47,7 @@ $cmd = "`"$vcvars`" >nul 2>nul && cd /d `"$root`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\print_model.cpp /Fe`"$out\print_model.exe`" /link `"$out\single.obj`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\separate_buffers.cpp /Fe`"$out\separate_buffers.exe`" /link `"$out\single.obj`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\moving_parts.cpp /Fe`"$out\moving_parts.exe`" /link `"$out\single.obj`"" +
+    " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\bending_mesh.cpp /Fe`"$out\bending_mesh.exe`" /link `"$out\single.obj`"" +
     " && cl $flags tools\dxmdump.cpp /Fe`"$out\dxmdump.exe`" /link $lib" +
     " && cl $flags tools\dxmview.cpp /Fe`"$out\dxmview.exe`" /link $lib d3d12.lib dxgi.lib d3dcompiler.lib user32.lib"
 cmd /c $cmd

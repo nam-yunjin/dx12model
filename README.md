@@ -43,7 +43,8 @@ would rather link a library.
 | `examples/print_model.cpp` | loading a model and reading meshes, materials and warnings; no Direct3D |
 | `examples/separate_buffers.cpp` | filling an engine's own mesh type: one array per attribute, one index array per material |
 | `examples/moving_parts.cpp` | parts that move on their own, with the animation read from the file |
-| `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes, animated parts |
+| `examples/bending_mesh.cpp` | meshes that bend: the matrices a skinning shader needs, and the same on the CPU |
+| `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes, animated parts, skinning shader |
 
 ## Status
 
@@ -59,11 +60,11 @@ would rather link a library.
 | 8 | Moving parts: nodes and their animation from FBX and GLB (wheels, windmills, doors) | Done |
 | 9 | `.dxmesh` cooked format and hot reload | |
 | 10 | Meshlets and GPU culling | |
-| 11 | Skin, animation of meshes that bend | |
+| 11 | Meshes that bend: skin from FBX and GLB, up to four joints per vertex (flags, arms, tails) | Done |
 | 12 | Benchmark against FBX SDK, Assimp and ufbx | |
 
-Not supported yet: normal and other texture maps, vertex colours, meshes that bend (skin, shape keys). Skinned GLB
-meshes are loaded in their rest pose. A part that cannot be read is left out and reported in `Model::warnings`.
+Not supported yet: normal and other texture maps, vertex colours, shape keys (morph targets). A part that cannot be
+read is left out and reported in `Model::warnings`.
 
 - FBX: binary 7.x only, no ASCII.
 - GLB: no `.gltf` with separate files, no Draco, meshopt or KTX2 compression, no sparse accessors or morph targets.
@@ -114,7 +115,9 @@ With `keepNodes` a mesh's vertices are relative to `Mesh::node`, so a mesh has t
 even when nothing is animated. `Model::nodes` holds the hierarchy and the rest pose, `Model::animations` one track
 per moving node; `dxm::Pose` blends the keys and walks the hierarchy without allocating.
 
-- FBX and GLB both. A skinned GLB mesh is not a movable part and stays in its rest pose.
+- FBX and GLB both. A mesh with a skeleton is not a movable part: see *Meshes that bend* below.
+- `dxm::Pose` reads `Model::nodes` and `Model::animations`, so the model has to stay alive while it plays. The
+  vertices and indices are not needed after the upload: `mesh.vertices = {}` and `mesh.indices = {}` free them.
 - Blender writes one GLB animation per object unless told otherwise: in the glTF export set *Animation > Mode* to
   *Scene* and turn *Split Animation by Object* off, and the whole scene is `animations[0]`. FBX needs no setting.
 - A track joins its keys with straight lines, so keys are added on load where the file wants more: a turn of over
@@ -123,6 +126,47 @@ per moving node; `dxm::Pose` blends the keys and walks the hierarchy without all
 - FBX: only the first animation layer of each animation is read.
 - Normals have to go through the inverse transpose of `world` (or be normalised after `world`, if the scale is
   even): Blender puts a scale of 100 on the top nodes of a file, and the vertices are that much smaller.
+
+## Meshes that bend
+
+A flag, an arm or a tail does not move as a whole: each vertex follows up to four joints of a skeleton (an armature
+in Blender), each with a weight. Without `keepSkin` such a mesh is loaded fixed in its rest pose, as before.
+
+```cpp
+dxm::ModelOptions options;
+options.keepSkin = true;                          // turns keepNodes on as well
+dxm::Load(L"flag.glb", model, options);            // or flag.fbx
+dxm::dx12::Upload(device, commandList, model, gpu);
+
+dxm::Pose(model, 0, seconds, true, pose.data());   // as for moving parts
+for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+    const dxm::Mesh& mesh = model.meshes[i];
+    if (mesh.skin == dxm::kNoSkin) continue;       // does not bend: draw it with its node's matrix
+    // one XMFLOAT4X4 per joint, straight into a mapped buffer that the vertex shader reads
+    dxm::SkinMatrices(model, mesh.skin, pose.data(), mappedBones);
+    dxm::dx12::Bind(commandList, gpu.meshes[i]);   // also sets the joints and weights, in vertex buffer slot 1
+}
+```
+
+```hlsl
+struct Bone { row_major float4x4 m; };
+StructuredBuffer<Bone> bones : register(t1);
+// uint4 joints : BLENDINDICES, float4 weights : BLENDWEIGHT, from dxm::dx12::SkinInputLayout()
+float4x4 m = bones[joints.x].m * weights.x + bones[joints.y].m * weights.y + bones[joints.z].m * weights.z + bones[joints.w].m * weights.w;
+float4 position = mul(mul(float4(pos, 1), m), viewProj);  // m takes the place of `world`
+```
+
+- `Mesh::influences` has the four joints and weights of every vertex, `Model::skins` the joints of each skeleton.
+  The weights of a vertex add up to 1. The vertices are as they were bound, which in an FBX file from Blender is
+  a hundred times smaller and lying on its side: they are only in place after skinning.
+- `dxm::SkinVertices` does the same on the CPU, for collision, picking or a bounding box. `Mesh::boundsMin/Max` are
+  those of the bind pose and say nothing about where the joints take the mesh.
+- A file with more than four joints on a vertex keeps the four strongest (FBX) or the first set (GLB) and says so
+  in `Model::warnings`. A skin that cannot be used is reported and the mesh stays fixed in its rest pose.
+- `tools/dxmview.cpp` has the whole shader, with normals. `dxmview file --cpu-skin` bends on the CPU instead; the
+  two pictures are compared in the tests.
+- Checked against Blender: every vertex of a bent mesh is where Blender puts it, to 0.005 mm from GLB and 0.03 mm
+  from FBX (`tests/blender_skin_reference.py`). Only files exported by Blender have been tried.
 
 ## Build and verify
 
