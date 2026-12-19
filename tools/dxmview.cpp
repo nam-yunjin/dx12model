@@ -1,0 +1,486 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "dx12model/dx12.h"
+
+#include <DirectXMath.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cwchar>
+
+using Microsoft::WRL::ComPtr;
+using namespace DirectX;
+
+namespace {
+constexpr UINT kWidth = 1280, kHeight = 720, kFrames = 2;
+constexpr DXGI_FORMAT kColor = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_D32_FLOAT;
+
+const char kShader[] = R"(
+cbuffer Constants : register(b0) { row_major float4x4 viewProj; float4 color; float4 lightMode; }; // color.a: 1 = textured, color.rgb is then the tint
+Texture2D diffuseMap : register(t0);
+SamplerState wrap : register(s0);
+struct VSIn { float3 pos : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD; };
+struct VSOut { float4 pos : SV_POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; };
+VSOut VS(VSIn i) { VSOut o; o.pos = mul(float4(i.pos, 1), viewProj); o.normal = i.normal; o.uv = i.uv; return o; }
+float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
+    float3 n = normalize(front ? i.normal : -i.normal);
+    if (lightMode.w > 0) return float4(n * 0.5 + 0.5, 1);
+    float3 light = lerp(float3(0.22, 0.22, 0.26), float3(0.42, 0.45, 0.52), n.y * 0.5 + 0.5) + 0.65 * saturate(dot(n, lightMode.xyz));
+    float3 base = color.rgb * lerp(1, diffuseMap.Sample(wrap, i.uv).rgb, color.a);
+    return float4(pow(saturate(base * light), 1 / 2.2), 1);
+})";
+
+struct Constants {
+    XMFLOAT4X4 viewProj;
+    XMFLOAT4 color;
+    XMFLOAT4 lightMode;
+};
+
+void Check(HRESULT hr, const char* what)
+{
+    if (SUCCEEDED(hr)) return;
+    std::fprintf(stderr, "%s failed: 0x%08lX\n", what, static_cast<unsigned long>(hr));
+    std::exit(1);
+}
+
+struct Camera {
+    float yaw = 35, pitch = 30, zoom = 1;
+    bool dragging = false;
+    POINT last{};
+} g_camera;
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    const POINT p{short(LOWORD(lp)), short(HIWORD(lp))};
+    switch (msg) {
+    case WM_LBUTTONDOWN: g_camera.dragging = true; g_camera.last = p; SetCapture(hwnd); return 0;
+    case WM_LBUTTONUP: g_camera.dragging = false; ReleaseCapture(); return 0;
+    case WM_MOUSEMOVE:
+        if (g_camera.dragging) {
+            g_camera.yaw += float(p.x - g_camera.last.x) * 0.4f;
+            g_camera.pitch = std::clamp(g_camera.pitch + float(p.y - g_camera.last.y) * 0.4f, -89.0f, 89.0f);
+            g_camera.last = p;
+        }
+        return 0;
+    case WM_MOUSEWHEEL: g_camera.zoom = std::clamp(g_camera.zoom * (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 1.15f : 1 / 1.15f), 0.05f, 100.0f); return 0;
+    case WM_KEYDOWN: if (wp == VK_ESCAPE) DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+struct Renderer {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 fenceValue = 0;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, srvHeap;
+    ComPtr<ID3D12Resource> color, depth;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso, psoDoubleSided;
+
+    void Init(bool debug)
+    {
+        if (debug) {
+            ComPtr<ID3D12Debug> d;
+            Check(D3D12GetDebugInterface(IID_PPV_ARGS(&d)), "D3D12 debug layer");
+            d->EnableDebugLayer();
+        }
+        Check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
+        Check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "D3D12CreateDevice");
+        D3D12_COMMAND_QUEUE_DESC q{};
+        Check(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "CreateCommandQueue");
+        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "CreateCommandAllocator");
+        Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)), "CreateCommandList");
+        Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence");
+        CreateTargets();
+        CreatePipeline();
+    }
+
+    ComPtr<ID3D12Resource> CreateTarget(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE& clear)
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = kWidth;
+        d.Height = kHeight;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = format;
+        d.SampleDesc.Count = 1;
+        d.Flags = flags;
+        ComPtr<ID3D12Resource> r;
+        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, &clear, IID_PPV_ARGS(&r)), "CreateCommittedResource");
+        return r;
+    }
+
+    static constexpr float kClear[4] = {0.53f, 0.66f, 0.80f, 1};
+
+    void CreateTargets()
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC h{};
+        h.NumDescriptors = 1;
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        Check(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&rtvHeap)), "RTV heap");
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        Check(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&dsvHeap)), "DSV heap");
+        D3D12_CLEAR_VALUE cc{};
+        cc.Format = kColor;
+        std::copy(kClear, kClear + 4, cc.Color);
+        color = CreateTarget(kColor, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE, cc);
+        D3D12_CLEAR_VALUE dc{};
+        dc.Format = kDepth;
+        dc.DepthStencil.Depth = 1;
+        depth = CreateTarget(kDepth, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, dc);
+        device->CreateRenderTargetView(color.Get(), nullptr, rtvHeap->GetCPUDescriptorHandleForHeapStart());
+        device->CreateDepthStencilView(depth.Get(), nullptr, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+    }
+
+    ComPtr<ID3DBlob> Compile(const char* entry, const char* target)
+    {
+        ComPtr<ID3DBlob> code, errors;
+        const HRESULT hr = D3DCompile(kShader, sizeof kShader - 1, "dxmview", nullptr, nullptr, entry, target, 0, 0, &code, &errors);
+        if (errors) std::fprintf(stderr, "%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+        Check(hr, "D3DCompile");
+        return code;
+    }
+
+    void CreatePipeline()
+    {
+        const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {1, &range};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_ANISOTROPIC;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        sampler.MaxAnisotropy = 8;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        ComPtr<ID3DBlob> blob, errors;
+        Check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "D3D12SerializeRootSignature");
+        Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "CreateRootSignature");
+
+        const auto vs = Compile("VS", "vs_5_0"), ps = Compile("PS", "ps_5_0");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        d.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        d.InputLayout = dxm::dx12::InputLayout();
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = kColor;
+        d.DSVFormat = kDepth;
+        d.SampleDesc.Count = 1;
+        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)), "CreateGraphicsPipelineState");
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&psoDoubleSided)), "CreateGraphicsPipelineState");
+    }
+
+    void CreateTextureViews(const dxm::dx12::GpuModel& gpu)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC h{};
+        h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        h.NumDescriptors = UINT(gpu.textures.size()) + 1;
+        h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        Check(device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&srvHeap)), "SRV heap");
+        D3D12_SHADER_RESOURCE_VIEW_DESC none{};
+        none.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        none.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        none.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        none.Texture2D.MipLevels = 1;
+        D3D12_CPU_DESCRIPTOR_HANDLE handle = srvHeap->GetCPUDescriptorHandleForHeapStart();
+        device->CreateShaderResourceView(nullptr, &none, handle);
+        for (const auto& texture : gpu.textures) {
+            handle.ptr += device->GetDescriptorHandleIncrementSize(h.Type);
+            device->CreateShaderResourceView(texture.Get(), texture ? nullptr : &none, handle);
+        }
+    }
+
+    void Barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+        list->ResourceBarrier(1, &b);
+    }
+
+    void ExecuteAndWait()
+    {
+        Check(list->Close(), "command list");
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        WaitForGpu();
+    }
+
+    void WaitForGpu()
+    {
+        Check(queue->Signal(fence.Get(), ++fenceValue), "Signal");
+        if (fence->GetCompletedValue() < fenceValue) {
+            Check(fence->SetEventOnCompletion(fenceValue, event), "SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+        }
+        Check(device->GetDeviceRemovedReason(), "device");
+    }
+
+    void Reset()
+    {
+        Check(allocator->Reset(), "allocator reset");
+        Check(list->Reset(allocator.Get(), nullptr), "list reset");
+    }
+
+    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, bool normals)
+    {
+        XMVECTOR lo = XMVectorReplicate(FLT_MAX), hi = XMVectorReplicate(-FLT_MAX);
+        for (const dxm::Mesh& m : model.meshes) {
+            lo = XMVectorMin(lo, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMin)));
+            hi = XMVectorMax(hi, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMax)));
+        }
+        const XMVECTOR center = (lo + hi) * 0.5f;
+        const float radius = std::max(1e-4f, XMVectorGetX(XMVector3Length(hi - lo)) * 0.5f);
+        const float distance = radius / std::sin(XMConvertToRadians(20)) / cam.zoom;
+        const XMVECTOR dir = XMVector3TransformNormal(XMVectorSet(0, 0, -1, 0), XMMatrixRotationRollPitchYaw(XMConvertToRadians(cam.pitch), XMConvertToRadians(cam.yaw), 0));
+        const float nearZ = std::max(distance - radius * 1.1f, distance * 0.01f);
+        const XMMATRIX vp = XMMatrixLookAtLH(center + dir * distance, center, XMVectorSet(0, 1, 0, 0)) *
+                            XMMatrixPerspectiveFovLH(XMConvertToRadians(40), float(kWidth) / kHeight, nearZ, distance + radius * 1.1f);
+
+        const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart(), dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        Barrier(color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ClearRenderTargetView(rtv, kClear, 0, nullptr);
+        list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+        list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        const D3D12_VIEWPORT viewport{0, 0, float(kWidth), float(kHeight), 0, 1};
+        const D3D12_RECT scissor{0, 0, LONG(kWidth), LONG(kHeight)};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        list->SetGraphicsRootSignature(root.Get());
+        ID3D12DescriptorHeap* heaps[] = {srvHeap.Get()};
+        list->SetDescriptorHeaps(1, heaps);
+        const UINT srvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        Constants c;
+        XMStoreFloat4x4(&c.viewProj, vp);
+        XMStoreFloat4(&c.lightMode, XMVectorSetW(XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0)), normals ? 1.0f : 0.0f));
+        for (const dxm::dx12::GpuMesh& mesh : gpu.meshes) {
+            dxm::dx12::Bind(list.Get(), mesh);
+            for (const dxm::SubMesh& s : mesh.subMeshes) {
+                const dxm::Material& material = model.materials[s.material];
+                const bool textured = material.diffuseTexture != dxm::kNoTexture && gpu.textures[material.diffuseTexture];
+                c.color = XMFLOAT4(textured ? material.textureTint : material.diffuse);
+                c.color.w = textured ? 1.0f : 0.0f;
+                D3D12_GPU_DESCRIPTOR_HANDLE srv = srvHeap->GetGPUDescriptorHandleForHeapStart();
+                if (textured) srv.ptr += UINT64(material.diffuseTexture + 1) * srvStep;
+                list->SetGraphicsRootDescriptorTable(1, srv);
+                list->SetPipelineState(material.doubleSided ? psoDoubleSided.Get() : pso.Get());
+                list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
+                dxm::dx12::Draw(list.Get(), s);
+            }
+        }
+        Barrier(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+
+    UINT64 ReportDebugMessages()
+    {
+        ComPtr<ID3D12InfoQueue> info;
+        if (FAILED(device.As(&info))) return 0;
+        const UINT64 n = info->GetNumStoredMessages();
+        UINT64 bad = 0;
+        for (UINT64 i = 0; i < n; ++i) {
+            SIZE_T len = 0;
+            info->GetMessage(i, nullptr, &len);
+            std::vector<char> buf(len);
+            auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+            if (FAILED(info->GetMessage(i, m, &len)) || m->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
+            std::fprintf(stderr, "D3D12: %s\n", m->pDescription);
+            ++bad;
+        }
+        return bad;
+    }
+};
+
+void SaveShot(Renderer& r, const wchar_t* path)
+{
+    const UINT pitch = (kWidth * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1u);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = UINT64(pitch) * kHeight;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> readback;
+    Check(r.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)), "readback buffer");
+    D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+    dst.pResource = readback.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint = {kColor, kWidth, kHeight, 1, pitch};
+    src.pResource = r.color.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    r.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    r.ExecuteAndWait();
+
+    uint8_t* data = nullptr;
+    Check(readback->Map(0, nullptr, reinterpret_cast<void**>(&data)), "readback map");
+    std::vector<uint8_t> pixels(size_t(kWidth) * kHeight * 4);
+    for (UINT y = 0; y < kHeight; ++y)
+        for (UINT x = 0; x < kWidth; ++x) {
+            const uint8_t* s = data + size_t(y) * pitch + x * 4;
+            uint8_t* o = &pixels[(size_t(y) * kWidth + x) * 4];
+            o[0] = s[2]; o[1] = s[1]; o[2] = s[0]; o[3] = 255;
+        }
+    const D3D12_RANGE none{0, 0};
+    readback->Unmap(0, &none);
+
+    BITMAPFILEHEADER fh{};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + DWORD(pixels.size());
+    BITMAPINFOHEADER ih{};
+    ih.biSize = sizeof ih;
+    ih.biWidth = kWidth;
+    ih.biHeight = -LONG(kHeight);
+    ih.biPlanes = 1;
+    ih.biBitCount = 32;
+    std::FILE* f = nullptr;
+    if (_wfopen_s(&f, path, L"wb") != 0 || !f) {
+        std::fprintf(stderr, "cannot write the screenshot\n");
+        std::exit(1);
+    }
+    std::fwrite(&fh, sizeof fh, 1, f);
+    std::fwrite(&ih, sizeof ih, 1, f);
+    std::fwrite(pixels.data(), 1, pixels.size(), f);
+    std::fclose(f);
+}
+
+void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const wchar_t* path, bool normals)
+{
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.lpszClassName = L"dxmview";
+    RegisterClassW(&wc);
+    RECT rc{0, 0, LONG(kWidth), LONG(kHeight)};
+    const DWORD style = WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    AdjustWindowRect(&rc, style, FALSE);
+    const std::wstring title = std::wstring(L"dxmview - ") + path;
+    HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
+                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
+
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    sd.Width = kWidth;
+    sd.Height = kHeight;
+    sd.Format = kColor;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = kFrames;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    ComPtr<IDXGISwapChain1> sc1;
+    ComPtr<IDXGISwapChain3> swap;
+    Check(r.factory->CreateSwapChainForHwnd(r.queue.Get(), hwnd, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
+    Check(sc1.As(&swap), "IDXGISwapChain3");
+
+    for (MSG msg{};;) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                r.WaitForGpu(); // the last Present may still be using the swap chain
+                return;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        r.Reset();
+        r.DrawScene(model, gpu, g_camera, normals);
+        ComPtr<ID3D12Resource> back;
+        Check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "GetBuffer");
+        r.Barrier(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        r.list->CopyResource(back.Get(), r.color.Get());
+        r.Barrier(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        r.ExecuteAndWait();
+        Check(swap->Present(1, 0), "Present");
+    }
+}
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    const wchar_t* shot = nullptr;
+    dxm::ModelOptions options;
+    bool normals = false, debug = false, usage = argc < 2;
+    for (int i = 2; i < argc; ++i) {
+        const auto is = [&](const wchar_t* name) { return !std::wcscmp(argv[i], name); };
+        if (is(L"--normals")) normals = true;
+        else if (is(L"--debug")) debug = true;
+        else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
+        else if (is(L"--textures") && i + 1 < argc) options.textureDirs.emplace_back(argv[++i]);
+        else if (is(L"--yaw") && i + 1 < argc) g_camera.yaw = float(_wtof(argv[++i]));
+        else if (is(L"--pitch") && i + 1 < argc) g_camera.pitch = std::clamp(float(_wtof(argv[++i])), -89.0f, 89.0f);
+        else if (is(L"--zoom") && i + 1 < argc) g_camera.zoom = std::clamp(float(_wtof(argv[++i])), 0.05f, 100.0f);
+        else usage = true;
+    }
+    if (usage) {
+        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug]\n", stderr);
+        return 2;
+    }
+
+    dxm::Model model;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (const auto res = dxm::Load(argv[1], model, options); !res) {
+        std::fprintf(stderr, "error at byte %zu: %s\n", res.offset, res.error.c_str());
+        return 1;
+    }
+    std::printf("loaded in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    for (const dxm::Warning& w : model.warnings) std::printf("warning: %s: %s (%zu)\n", w.mesh.c_str(), w.message.c_str(), w.count);
+    if (model.meshes.empty()) {
+        std::fputs("the file contains no meshes\n", stderr);
+        return 1;
+    }
+
+    Renderer r;
+    r.Init(debug);
+    dxm::dx12::GpuModel gpu;
+    Check(dxm::dx12::Upload(r.device.Get(), r.list.Get(), model, gpu), "Upload");
+    r.ExecuteAndWait();
+    gpu.ReleaseUploadBuffer();
+    r.CreateTextureViews(gpu);
+    const auto loaded = std::count_if(gpu.textures.begin(), gpu.textures.end(), [](const auto& t) { return t != nullptr; });
+    std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(gpu.bytes) / 1048576.0, size_t(loaded), gpu.textures.size());
+
+    if (shot) {
+        r.Reset();
+        r.DrawScene(model, gpu, g_camera, normals);
+        SaveShot(r, shot);
+    } else {
+        RunWindow(r, model, gpu, argv[1], normals);
+    }
+    if (debug) {
+        const UINT64 bad = r.ReportDebugMessages();
+        std::printf("debug layer: %llu errors/warnings\n", static_cast<unsigned long long>(bad));
+        if (bad) return 1;
+    }
+    return 0;
+}
