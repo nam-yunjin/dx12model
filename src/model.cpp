@@ -94,16 +94,28 @@ Lcl LclValues(const Document& doc, const FbxNode& model)
     return {PVec(doc, model, "Lcl Translation"), PVec(doc, model, "Lcl Rotation"), PVec(doc, model, "Lcl Scaling", {1, 1, 1})};
 }
 
-Affine LocalTransform(const Document& doc, const FbxNode& model, const Lcl& v)
-{
-    const V3 rp = PVec(doc, model, "RotationPivot"), sp = PVec(doc, model, "ScalingPivot");
-    return Translate(v.translation + PVec(doc, model, "RotationOffset") + rp) *
-           Rotate(PVec(doc, model, "PreRotation")) *
-           Rotate(v.rotation, int64_t(PDouble(doc, model, "RotationOrder", 0))) *
-           InverseRotation(Rotate(PVec(doc, model, "PostRotation"))) *
-           Translate(PVec(doc, model, "ScalingOffset") + sp - rp) *
-           Scale(v.scaling) * Translate(sp * -1.0);
-}
+// The part of a node's transform that an animation does not change. Looking these up means searching the
+// node's properties by name, far too slow to do again for every key.
+struct Pivots {
+    V3 rotationOffset, rotationPivot, scalingPivot;
+    Affine preRotation, postRotationInverse, beforeScale;
+    int64_t order = 0;
+
+    Pivots(const Document& doc, const FbxNode& model)
+        : rotationOffset(PVec(doc, model, "RotationOffset")), rotationPivot(PVec(doc, model, "RotationPivot")), scalingPivot(PVec(doc, model, "ScalingPivot")),
+          preRotation(Rotate(PVec(doc, model, "PreRotation"))), postRotationInverse(InverseRotation(Rotate(PVec(doc, model, "PostRotation")))),
+          beforeScale(Translate(PVec(doc, model, "ScalingOffset") + scalingPivot - rotationPivot)), order(int64_t(PDouble(doc, model, "RotationOrder", 0)))
+    {
+    }
+
+    Affine Local(const Lcl& v) const
+    {
+        return Translate(v.translation + rotationOffset + rotationPivot) * preRotation * Rotate(v.rotation, order) * postRotationInverse * beforeScale *
+               Scale(v.scaling) * Translate(scalingPivot * -1.0);
+    }
+};
+
+Affine LocalTransform(const Document& doc, const FbxNode& model, const Lcl& v) { return Pivots(doc, model).Local(v); }
 
 Affine LocalTransform(const Document& doc, const FbxNode& model) { return LocalTransform(doc, model, LclValues(doc, model)); }
 
@@ -116,12 +128,15 @@ struct Curve {
 
     size_t Size() const { return std::min(times.size, std::max(values.size, wide.size)); }
     double Value(size_t i) const { return values.size ? double(values[i]) : wide[i]; }
-    // Straight line between keys. Tangents are not read, which is exact for baked animation.
-    double At(int64_t time, double fallback) const
+    // Straight line between keys. Tangents are not read, which is exact for baked animation. `hint` is where
+    // the last call found the time: asked for times in rising order, it is that key or the one after.
+    double At(int64_t time, double fallback, size_t& hint) const
     {
         const size_t n = Size();
         if (!n) return fallback;
-        const size_t next = size_t(std::upper_bound(times.data, times.data + n, time) - times.data);
+        const auto isNext = [&](size_t k) { return k <= n && (k == 0 || times[k - 1] <= time) && (k == n || times[k] > time); };
+        const size_t next = isNext(hint) ? hint : isNext(hint + 1) ? hint + 1 : size_t(std::upper_bound(times.data, times.data + n, time) - times.data);
+        hint = next;
         if (next == 0) return Value(0);
         if (next == n) return Value(n - 1);
         // as doubles: the times of a damaged file can be far enough apart to overflow an integer
@@ -736,24 +751,41 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
         std::vector<int64_t> times, samples;
         size_t budget = 1u << 20; // keys the whole animation may hold, so a damaged file cannot ask for the moon
         for (const Animated& a : animated) {
+            // Baked animation gives every curve of a node the same times, already in order. Then the first
+            // curve's times are the answer, and nine lists need not be sorted into one.
             times.clear();
-            for (const Curve& c : a.curves) times.insert(times.end(), c.times.data, c.times.data + c.Size());
-            std::sort(times.begin(), times.end());
+            bool alike = true;
+            const Curve* first = nullptr;
+            for (const Curve& c : a.curves) {
+                if (!c.Size()) continue;
+                if (!first) first = &c;
+                alike = alike && c.Size() == first->Size() && std::equal(c.times.data, c.times.data + c.Size(), first->times.data);
+            }
+            alike = alike && first && std::is_sorted(first->times.data, first->times.data + first->Size());
+            if (alike) {
+                times.assign(first->times.data, first->times.data + first->Size());
+            } else {
+                for (const Curve& c : a.curves) times.insert(times.end(), c.times.data, c.times.data + c.Size());
+                std::sort(times.begin(), times.end());
+            }
             times.erase(std::unique(times.begin(), times.end()), times.end());
             if (times.empty()) times.push_back(begin);
 
+            size_t hints[9] = {};
             const auto valuesAt = [&](int64_t time) {
                 double v[9];
-                for (int i = 0; i < 9; ++i) v[i] = a.curves[i].At(time, a.fallback[i]);
+                for (int i = 0; i < 9; ++i) v[i] = a.curves[i].At(time, a.fallback[i], hints[i]);
                 return Lcl{{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[6], v[7], v[8]}};
             };
             // Angles are blended as angles in the file but as quaternions in a track. The two agree
             // only over a small turn, so a far turn between two keys gets keys in between.
             samples.clear();
+            V3 to = valuesAt(times[0]).rotation;
             for (size_t k = 0; k < times.size() && samples.size() <= budget; ++k) {
                 samples.push_back(times[k]);
                 if (k + 1 == times.size()) break;
-                const V3 from = valuesAt(times[k]).rotation, to = valuesAt(times[k + 1]).rotation;
+                const V3 from = to; // where the last step ended
+                to = valuesAt(times[k + 1]).rotation;
                 const double turn = std::max({std::abs(to.x - from.x), std::abs(to.y - from.y), std::abs(to.z - from.z)});
                 const double span = double(times[k + 1]) - double(times[k]);
                 const size_t steps = std::isfinite(turn) && span < 4e18 ? size_t(std::min(std::ceil(turn / 5.0), 4096.0)) : 1;
@@ -765,15 +797,17 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             }
             budget -= samples.size();
 
+            const Pivots pivots(doc, *a.model);
             Track track;
             track.node = a.node;
             track.times.resize(samples.size());
             track.translations.resize(samples.size() * 3);
             track.rotations.resize(samples.size() * 4);
             track.scales.resize(samples.size() * 3);
+            std::fill(hints, hints + 9, size_t(0)); // the times start over
             for (size_t k = 0; k < samples.size(); ++k) {
                 track.times[k] = float((double(samples[k]) - double(begin)) / kTicksPerSecond);
-                Decompose(axes * LocalTransform(doc, *a.model, valuesAt(samples[k])) * axesInverse, &track.translations[k * 3], &track.rotations[k * 4], &track.scales[k * 3]);
+                Decompose(axes * pivots.Local(valuesAt(samples[k])) * axesInverse, &track.translations[k * 3], &track.rotations[k * 4], &track.scales[k * 3]);
             }
             animation.tracks.push_back(std::move(track));
         }
