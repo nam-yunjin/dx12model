@@ -24,6 +24,26 @@ for (auto& mesh : gpu.meshes) {
 
 Output is left-handed, Y up, clockwise front faces, top-left UV origin, in metres.
 
+## Add it to your project
+
+Windows, Visual Studio 2019 or later. There is nothing to install and nothing to build first.
+
+1. Copy the `include` folder and `single\dx12model.cpp` into your project.
+2. Add the `include` folder to *C/C++ > Additional Include Directories*.
+3. Add `dx12model.cpp` to the project. In that one file's properties set *C++ Language Standard* to C++17 and
+   *Precompiled Header* to *Not Using*.
+
+Your own code can stay C++14 and keep its precompiled header: `model.h`, `dx12.h`, `image.h` and `result.h` compile
+that way, only `fbx.h` needs C++17. The Windows libraries that decode PNG and JPEG are linked automatically.
+Without D3D12, `dx12model/model.h` alone gives the meshes. `build.ps1` also makes `build\dx12model.lib`, if you
+would rather link a library.
+
+| Example | Shows |
+|---|---|
+| `examples/print_model.cpp` | loading a model and reading meshes, materials and warnings; no Direct3D |
+| `examples/separate_buffers.cpp` | filling an engine's own mesh type: one array per attribute, one index array per material |
+| `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes |
+
 ## Status
 
 | Step | Content | State |
@@ -34,10 +54,11 @@ Output is left-handed, Y up, clockwise front faces, top-left UV origin, in metre
 | 4 | Base colour textures: embedded or external; DDS, TGA, PNG, JPEG, BMP; sRGB mip chain | Done |
 | 5 | GLB (binary glTF 2.0) through the same `dxm::Load` | Done |
 | 6 | Transparency: cut-out (leaves, fences) and blended (glass) materials | Done |
-| 7 | Load models in the game; `.dxmesh` cooked format and hot reload | |
-| 8 | Meshlets and GPU culling | |
-| 9 | Skin, animation | |
-| 10 | Benchmark against FBX SDK, Assimp and ufbx | |
+| 7 | Used in a game: C++14 headers, single-file build, per-attribute buffers | Done |
+| 8 | `.dxmesh` cooked format and hot reload | |
+| 9 | Meshlets and GPU culling | |
+| 10 | Skin, animation | |
+| 11 | Benchmark against FBX SDK, Assimp and ufbx | |
 
 Not supported yet: normal and other texture maps, vertex colours, animation. Skinned GLB meshes are loaded
 in their rest pose. A part that cannot be read is left out and reported in `Model::warnings`.
@@ -47,12 +68,8 @@ in their rest pose. A part that cannot be read is left out and reported in `Mode
 
 `dxm::LoadMemory(data, size, model)` does the same for a file that is already in memory.
 
-To use it, add `include` to the include path and either add `single\dx12model.cpp` to your project, compiled as
-C++17 without a precompiled header, or link `build\dx12model.lib`. Your own code can stay C++14: `model.h`, `dx12.h`,
-`image.h` and `result.h` compile that way, only `fbx.h` needs C++17. The Windows libraries that decode PNG and JPEG
-are linked automatically. Without D3D12, `dx12model/model.h` alone gives the meshes.
-
-Paths are `std::wstring`, or UTF-8 in a `std::string`. For an engine that keeps one vertex buffer per attribute,
+Paths are `std::wstring`, or UTF-8 in a `std::string`; `argv` of a plain `main` is not UTF-8 on Windows, so use
+`wmain`. For an engine that keeps one vertex buffer per attribute,
 `CopyPositions`, `CopyNormals`, `CopyTangents` and `CopyUvs` write one attribute of a mesh to an array of its own.
 Textures are looked up at the stored path, next to the model, then in `ModelOptions::textureDirs`, also as a converted
 `.dds`. A texture that cannot be loaded becomes a warning and the material colour is used.
@@ -74,7 +91,7 @@ texture is transparent. Set `ModelOptions::detectAlpha = false` to turn that off
 ## Build and verify
 
 ```powershell
-build.ps1                              # build\dx12model.lib and the tools
+build.ps1                              # build\dx12model.lib, the tools, the examples, single\dx12model.cpp
 test.ps1 model.fbx model.glb           # every test below; models are optional
 build\dxmview.exe model.fbx            # viewer, also for .glb: drag to orbit, wheel to zoom
 build\dxmview.exe model.fbx --textures DIR # also look for texture files in DIR
@@ -90,4 +107,9 @@ build\dxmdump.exe model.fbx            # raw node tree
 - GLB: `python -I tests\glb_test.py build\dxmdump.exe model.glb` does the same for GLB and loads 800 damaged files.
 - Textures: `python -I tests\texture_test.py build\dxmview.exe` renders known images in every format
   and compares pixels; it also covers file lookup, damaged files and transparency.
+- C++14: `tests\cpp14_test.cpp` is built as C++14 against the single-file build and loads each model given.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
