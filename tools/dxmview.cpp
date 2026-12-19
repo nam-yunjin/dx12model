@@ -23,12 +23,13 @@ constexpr DXGI_FORMAT kColor = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_
 
 const char kShader[] = R"(
 // color: diffuse, or the tint of the texture. alpha.x: 1 = textured, alpha.y: cutoff or -1, alpha.z: 1 = blended
-cbuffer Constants : register(b0) { row_major float4x4 viewProj; float4 color; float4 lightMode; float4 alpha; };
+// world: where the mesh's part is right now. normalWorld: its inverse transpose, which keeps normals upright under uneven scale
+cbuffer Constants : register(b0) { row_major float4x4 viewProj; row_major float4x4 world; row_major float4x4 normalWorld; float4 color; float4 lightMode; float4 alpha; };
 Texture2D diffuseMap : register(t0);
 SamplerState wrap : register(s0);
 struct VSIn { float3 pos : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD; };
 struct VSOut { float4 pos : SV_POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; };
-VSOut VS(VSIn i) { VSOut o; o.pos = mul(float4(i.pos, 1), viewProj); o.normal = i.normal; o.uv = i.uv; return o; }
+VSOut VS(VSIn i) { VSOut o; o.pos = mul(mul(float4(i.pos, 1), world), viewProj); o.normal = mul(i.normal, (float3x3)normalWorld); o.uv = i.uv; return o; }
 float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
     float4 base = color * lerp(1, diffuseMap.Sample(wrap, i.uv), alpha.x);
     if (alpha.y >= 0) clip(base.a - alpha.y);
@@ -40,6 +41,8 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
 
 struct Constants {
     XMFLOAT4X4 viewProj;
+    XMFLOAT4X4 world;
+    XMFLOAT4X4 normalWorld;
     XMFLOAT4 color;
     XMFLOAT4 lightMode;
     XMFLOAT4 alpha;
@@ -77,6 +80,47 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+
+struct Box {
+    XMVECTOR lo = XMVectorReplicate(FLT_MAX), hi = XMVectorReplicate(-FLT_MAX);
+};
+
+// What the viewer plays: the first animation if there is one, the rest pose otherwise.
+struct Playback {
+    const dxm::Model& model;
+    uint32_t animation;
+    std::vector<float> pose;
+
+    explicit Playback(const dxm::Model& m) : model(m), animation(m.animations.empty() ? dxm::kRestPose : 0), pose(m.nodes.size() * 16) {}
+
+    const float* At(float seconds)
+    {
+        dxm::Pose(model, animation, seconds, true, pose.data());
+        return pose.data();
+    }
+
+    float Duration() const { return animation == dxm::kRestPose ? 0.0f : model.animations[animation].duration; }
+
+    // Everything the model reaches while it plays, so the camera does not follow a part around.
+    Box Reach()
+    {
+        Box box;
+        const int steps = Duration() > 0 ? 32 : 0;
+        for (int s = 0; s <= steps; ++s) {
+            const float* p = At(steps ? Duration() * float(s) / float(steps + 1) : 0.0f);
+            for (const dxm::Mesh& m : model.meshes) {
+                const XMMATRIX world = m.node == dxm::kNoNode ? XMMatrixIdentity() : XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(p + size_t(m.node) * 16));
+                for (int corner = 0; corner < 8; ++corner) {
+                    const XMVECTOR v = XMVector3TransformCoord(XMVectorSet((corner & 1 ? m.boundsMax : m.boundsMin)[0], (corner & 2 ? m.boundsMax : m.boundsMin)[1],
+                                                                           (corner & 4 ? m.boundsMax : m.boundsMin)[2], 1), world);
+                    box.lo = XMVectorMin(box.lo, v);
+                    box.hi = XMVectorMax(box.hi, v);
+                }
+            }
+        }
+        return box;
+    }
+};
 
 struct Renderer {
     ComPtr<IDXGIFactory4> factory;
@@ -268,13 +312,13 @@ struct Renderer {
         Check(list->Reset(allocator.Get(), nullptr), "list reset");
     }
 
-    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, bool normals)
+    // `pose`: 16 floats per node from dxm::Pose. `scene`: the box the camera frames.
+    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, bool normals, const float* pose, const Box& scene)
     {
-        XMVECTOR lo = XMVectorReplicate(FLT_MAX), hi = XMVectorReplicate(-FLT_MAX);
-        for (const dxm::Mesh& m : model.meshes) {
-            lo = XMVectorMin(lo, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMin)));
-            hi = XMVectorMax(hi, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMax)));
-        }
+        const XMVECTOR lo = scene.lo, hi = scene.hi;
+        const auto worldOf = [&](const dxm::Mesh& m) {
+            return m.node == dxm::kNoNode ? XMMatrixIdentity() : XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(pose + size_t(m.node) * 16));
+        };
         const XMVECTOR center = (lo + hi) * 0.5f;
         const float radius = std::max(1e-4f, XMVectorGetX(XMVector3Length(hi - lo)) * 0.5f);
         const float distance = radius / std::sin(XMConvertToRadians(20)) / cam.zoom;
@@ -317,8 +361,14 @@ struct Renderer {
         // Opaque and Mask first, in any order. Blend goes last and from far to near; sorting whole meshes is
         // as fine as this viewer gets.
         std::vector<std::pair<float, size_t>> blended;
-        for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+        const auto place = [&](size_t i) {
+            const XMMATRIX world = worldOf(model.meshes[i]);
+            XMStoreFloat4x4(&c.world, world);
+            XMStoreFloat4x4(&c.normalWorld, XMMatrixTranspose(XMMatrixInverse(nullptr, world)));
             dxm::dx12::Bind(list.Get(), gpu.meshes[i]);
+        };
+        for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+            place(i);
             bool later = false;
             for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes) {
                 if (model.materials[s.material].alphaMode == dxm::AlphaMode::Blend) later = true;
@@ -326,11 +376,11 @@ struct Renderer {
             }
             const dxm::Mesh& m = model.meshes[i];
             const XMVECTOR middle = (XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMin)) + XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMax))) * 0.5f;
-            if (later) blended.push_back({XMVectorGetX(XMVector3LengthSq(middle - eye)), i});
+            if (later) blended.push_back({XMVectorGetX(XMVector3LengthSq(XMVector3TransformCoord(middle, worldOf(m)) - eye)), i});
         }
         std::sort(blended.begin(), blended.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         for (const auto& [distanceSq, i] : blended) {
-            dxm::dx12::Bind(list.Get(), gpu.meshes[i]);
+            place(i);
             for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes)
                 if (model.materials[s.material].alphaMode == dxm::AlphaMode::Blend) draw(s);
         }
@@ -411,8 +461,9 @@ void SaveShot(Renderer& r, const wchar_t* path)
     std::fclose(f);
 }
 
-void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const wchar_t* path, bool normals)
+void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const wchar_t* path, bool normals, Playback& play, const Box& scene)
 {
+    const auto started = std::chrono::steady_clock::now();
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -449,7 +500,7 @@ void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& 
             DispatchMessageW(&msg);
         }
         r.Reset();
-        r.DrawScene(model, gpu, g_camera, normals);
+        r.DrawScene(model, gpu, g_camera, normals, play.At(std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count()), scene);
         ComPtr<ID3D12Resource> back;
         Check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "GetBuffer");
         r.Barrier(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -466,6 +517,8 @@ int wmain(int argc, wchar_t** argv)
     const wchar_t* shot = nullptr;
     dxm::ModelOptions options;
     bool normals = false, debug = false, usage = argc < 2;
+    float time = 0;
+    options.keepNodes = true; // so that animated parts can move; a still model looks the same either way
     for (int i = 2; i < argc; ++i) {
         const auto is = [&](const wchar_t* name) { return !std::wcscmp(argv[i], name); };
         if (is(L"--normals")) normals = true;
@@ -474,11 +527,12 @@ int wmain(int argc, wchar_t** argv)
         else if (is(L"--textures") && i + 1 < argc) options.textureDirs.emplace_back(argv[++i]);
         else if (is(L"--yaw") && i + 1 < argc) g_camera.yaw = float(_wtof(argv[++i]));
         else if (is(L"--pitch") && i + 1 < argc) g_camera.pitch = std::clamp(float(_wtof(argv[++i])), -89.0f, 89.0f);
+        else if (is(L"--time") && i + 1 < argc) time = float(_wtof(argv[++i]));
         else if (is(L"--zoom") && i + 1 < argc) g_camera.zoom = std::clamp(float(_wtof(argv[++i])), 0.05f, 100.0f);
         else usage = true;
     }
     if (usage) {
-        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug]\n", stderr);
+        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--time SECONDS] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug]\n", stderr);
         return 2;
     }
 
@@ -505,12 +559,15 @@ int wmain(int argc, wchar_t** argv)
     const auto loaded = std::count_if(gpu.textures.begin(), gpu.textures.end(), [](const auto& t) { return t != nullptr; });
     std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(gpu.bytes) / 1048576.0, size_t(loaded), gpu.textures.size());
 
+    Playback play(model);
+    const Box scene = play.Reach();
+    for (const dxm::Animation& a : model.animations) std::printf("animation \"%s\": %.2f s, %zu moving parts\n", a.name.c_str(), a.duration, a.tracks.size());
     if (shot) {
         r.Reset();
-        r.DrawScene(model, gpu, g_camera, normals);
+        r.DrawScene(model, gpu, g_camera, normals, play.At(time), scene);
         SaveShot(r, shot);
     } else {
-        RunWindow(r, model, gpu, argv[1], normals);
+        RunWindow(r, model, gpu, argv[1], normals, play, scene);
     }
     if (debug) {
         const UINT64 bad = r.ReportDebugMessages();

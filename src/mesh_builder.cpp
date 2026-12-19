@@ -57,6 +57,7 @@ void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWin
         if (dropDegenerate) return;
         fn = {0, 1, 0};
     }
+    if (mirroredLater) fn = fn * -1.0;
     for (Corner* k : {&a, &b, &c})
         if (!Normalize(k->normal)) {
             k->normal = fn;

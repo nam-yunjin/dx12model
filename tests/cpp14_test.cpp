@@ -4,6 +4,7 @@
 using namespace std;
 #include "dx12model/dx12.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -42,6 +43,35 @@ int wmain(int argc, wchar_t** argv)
                 return puts("a copied attribute differs from the vertex"), 1;
         }
     }
+    // movable parts. That every vertex rests where the baked model has it is checked triangle by triangle in
+    // tests/mesh_test.py; here it is the API: indices in range, parents first, looping, the rest pose.
+    options.keepNodes = true;
+    dxm::Model parts;
+    if (!dxm::Load(argv[1], parts, options) || parts.meshes.size() != wide.meshes.size()) return puts("keepNodes gives different meshes"), 1;
+    vector<float> pose(parts.nodes.size() * 16), again(pose.size());
+    for (const dxm::Mesh& mesh : parts.meshes)
+        if (mesh.node != dxm::kNoNode && mesh.node >= parts.nodes.size()) return puts("a mesh names a node that does not exist"), 1;
+    for (const dxm::Animation& animation : parts.animations)
+        for (const dxm::Track& track : animation.tracks) {
+            const size_t keys = track.times.size();
+            if (track.node >= parts.nodes.size() || !keys || track.translations.size() != keys * 3 || track.rotations.size() != keys * 4 || track.scales.size() != keys * 3)
+                return puts("a track is not well formed"), 1;
+            for (size_t k = 1; k < keys; ++k)
+                if (track.times[k] < track.times[k - 1]) return puts("the keys of a track are out of order"), 1;
+        }
+    for (size_t i = 0; i < parts.nodes.size(); ++i)
+        if (parts.nodes[i].parent != dxm::kNoNode && parts.nodes[i].parent >= i) return puts("a parent comes after its child"), 1;
+    // looping: a whole number of rounds later the pose is the same one, and an index out of range is the rest pose
+    for (uint32_t a = 0; a < parts.animations.size(); ++a) {
+        const float d = parts.animations[a].duration;
+        dxm::Pose(parts, a, d * 0.25f, true, pose.data());
+        dxm::Pose(parts, a, d * 2.25f, true, again.data());
+        for (size_t i = 0; i < pose.size(); ++i)
+            if (fabsf(pose[i] - again[i]) > 1e-3f * max(1.0f, fabsf(pose[i]))) return puts("a looped animation does not repeat"), 1;
+    }
+    dxm::Pose(parts, dxm::kRestPose, 0, false, pose.data());
+    dxm::Pose(parts, uint32_t(parts.animations.size()), 1, true, again.data());
+    if (pose != again) return puts("an animation that does not exist is not the rest pose"), 1;
     puts("ok");
     return 0;
 }

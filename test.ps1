@@ -1,6 +1,7 @@
 # Runs every test. Build first with build.ps1.
 #   test.ps1                       synthetic cases only
 #   test.ps1 a.fbx b.glb ...       also checks these models triangle by triangle
+#   test.ps1 tests\data\windmill.json  also checks an animated scene against Blender, see tests\blender_reference.py
 param([Parameter(ValueFromRemainingArguments)][string[]]$Models)
 
 $root = $PSScriptRoot
@@ -21,10 +22,12 @@ function Run($name, $script, $exe, $more) {
 Run 'mesh' 'mesh_test.py' $dump $fbx
 Run 'glb' 'glb_test.py' $dump $glb
 Run 'texture' 'texture_test.py' $view @()
+# movable parts and animation; a .json next to an FBX is what Blender says about that file
+Run 'animation' 'animation_test.py' $dump @($Models | Where-Object { $_ -like '*.json' })
 
 # the public API from a C++14 program linked against the single-file build; needs a model to load
 $api = Join-Path $root 'build\cpp14_test.exe'
-foreach ($m in $Models) {
+foreach ($m in @($fbx) + @($glb)) {
     Write-Host "== C++14 API: $m"
     & $api $m
     if ($LASTEXITCODE -ne 0) { $failed += "C++14 API: $m" }

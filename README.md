@@ -42,7 +42,8 @@ would rather link a library.
 |---|---|
 | `examples/print_model.cpp` | loading a model and reading meshes, materials and warnings; no Direct3D |
 | `examples/separate_buffers.cpp` | filling an engine's own mesh type: one array per attribute, one index array per material |
-| `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes |
+| `examples/moving_parts.cpp` | parts that move on their own, with the animation read from the file |
+| `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes, animated parts |
 
 ## Status
 
@@ -55,13 +56,14 @@ would rather link a library.
 | 5 | GLB (binary glTF 2.0) through the same `dxm::Load` | Done |
 | 6 | Transparency: cut-out (leaves, fences) and blended (glass) materials | Done |
 | 7 | Used in a game: C++14 headers, single-file build, per-attribute buffers | Done |
-| 8 | `.dxmesh` cooked format and hot reload | |
-| 9 | Meshlets and GPU culling | |
-| 10 | Skin, animation | |
-| 11 | Benchmark against FBX SDK, Assimp and ufbx | |
+| 8 | Moving parts: nodes and their animation from FBX (wheels, windmills, doors) | Done |
+| 9 | `.dxmesh` cooked format and hot reload | |
+| 10 | Meshlets and GPU culling | |
+| 11 | Skin, animation of meshes that bend | |
+| 12 | Benchmark against FBX SDK, Assimp and ufbx | |
 
-Not supported yet: normal and other texture maps, vertex colours, animation. Skinned GLB meshes are loaded
-in their rest pose. A part that cannot be read is left out and reported in `Model::warnings`.
+Not supported yet: normal and other texture maps, vertex colours, meshes that bend (skin, shape keys). Skinned GLB
+meshes are loaded in their rest pose. A part that cannot be read is left out and reported in `Model::warnings`.
 
 - FBX: binary 7.x only, no ASCII.
 - GLB: no `.gltf` with separate files, no Draco, meshopt or KTX2 compression, no sparse accessors or morph targets.
@@ -88,14 +90,47 @@ FBX does not say how a texture's alpha is meant, so a material becomes `Mask` wh
 texture is transparent. Set `ModelOptions::detectAlpha = false` to turn that off, or change `alphaMode` after loading.
 `tools/dxmview.cpp` draws all three modes.
 
+## Moving parts
+
+A wheel turns about its axle and the sails of a windmill about the hub: each part moves as a whole, around its own
+origin. Animate that in Blender or Maya, export it, and the motion is played from the file.
+
+```cpp
+dxm::ModelOptions options;
+options.keepNodes = true;                       // keep the parts movable instead of fixing every mesh in place
+dxm::Load(L"windmill.fbx", model, options);
+
+std::vector<float> pose(model.nodes.size() * 16); // one XMFLOAT4X4 per node; make it once
+dxm::Pose(model, 0, seconds, true, pose.data());  // animation 0, looping; dxm::kRestPose for the rest pose
+
+for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+    const uint32_t node = model.meshes[i].node;   // dxm::kNoNode: the mesh is not a movable part
+    XMMATRIX world = XMLoadFloat4x4((const XMFLOAT4X4*)&pose[node * 16]) * objectWorld;
+    // set `world` for the shader, then Bind and Draw as before
+}
+```
+
+With `keepNodes` a mesh's vertices are relative to `Mesh::node`, so a mesh has to be drawn with its node's matrix
+even when nothing is animated. `Model::nodes` holds the hierarchy and the rest pose, `Model::animations` one track
+per moving node; `dxm::Pose` blends the keys and walks the hierarchy without allocating.
+
+- FBX only for now. A GLB loads as before, with every mesh fixed in place.
+- Keys are joined by straight lines. Blender and Maya write a key per frame when they export, so nothing is lost;
+  a hand-made file with few keys and curved tangents would move a little differently.
+- Only the first animation layer of each animation is read.
+- Normals have to go through the inverse transpose of `world` (or be normalised after `world`, if the scale is
+  even): Blender puts a scale of 100 on the top nodes of a file, and the vertices are that much smaller.
+
 ## Build and verify
 
 ```powershell
 build.ps1                              # build\dx12model.lib, the tools, the examples, single\dx12model.cpp
 test.ps1 model.fbx model.glb           # every test below; models are optional
+test.ps1 tests\data\windmill.json      # also compares an animated scene with Blender's own positions
 build\dxmview.exe model.fbx            # viewer, also for .glb: drag to orbit, wheel to zoom
 build\dxmview.exe model.fbx --textures DIR # also look for texture files in DIR
-build\dxmdump.exe model.fbx --mesh     # converted meshes, warnings, timing
+build\dxmview.exe model.fbx --shot a.bmp --time 0.5 # a picture of the animation half a second in
+build\dxmdump.exe model.fbx --mesh     # converted meshes, warnings, timing; --nodes adds the parts and animations
 build\dxmdump.exe model.fbx            # raw node tree
 ```
 
@@ -107,6 +142,11 @@ build\dxmdump.exe model.fbx            # raw node tree
 - GLB: `python -I tests\glb_test.py build\dxmdump.exe model.glb` does the same for GLB and loads 800 damaged files.
 - Textures: `python -I tests\texture_test.py build\dxmview.exe` renders known images in every format
   and compares pixels; it also covers file lookup, damaged files and transparency.
+- Moving parts: `python -I tests\animation_test.py build\dxmdump.exe tests\data\windmill.json` places the parts
+  of synthetic files at chosen times and compares with positions worked out in Python, loads 150 damaged
+  animations, and compares a scene exported from Blender with where Blender itself puts every vertex at ten
+  frames (`tests\blender_reference.py` makes that scene). Each model given is also loaded as movable parts
+  and has to come out the same.
 - C++14: `tests\cpp14_test.cpp` is built as C++14 against the single-file build and loads each model given.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.
 

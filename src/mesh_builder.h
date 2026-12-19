@@ -77,6 +77,7 @@ struct TriangleList {
     std::vector<Corner> corners;
     std::vector<uint32_t> slots;
     size_t badNormals = 0, degenerate = 0;
+    bool mirroredLater = false; // the mesh is drawn through a mirror, so a triangle faces the other way than its order says
 
     void Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate);
 };

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -149,14 +150,57 @@ dxm::Result LoadModel(const wchar_t* path, dxm::Model& model, const dxm::ModelOp
     return dxm::LoadMemory(bytes.data(), bytes.size(), model, options);
 }
 
-void PrintObj(const dxm::Model& model)
+// Moves a vertex of a movable part to where the pose puts it, the way a vertex shader would.
+dxm::Vertex Posed(dxm::Vertex v, const float* m)
+{
+    // normals need the inverse transpose, which for a 3x3 is the cofactor matrix over the determinant
+    const float c[3][3] = {{m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8]},
+                           {m[2] * m[9] - m[1] * m[10], m[0] * m[10] - m[2] * m[8], m[1] * m[8] - m[0] * m[9]},
+                           {m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4]}};
+    const float sign = m[0] * c[0][0] + m[1] * c[0][1] + m[2] * c[0][2] < 0 ? -1.0f : 1.0f;
+    dxm::Vertex out = v;
+    float n[3], t[3];
+    for (int i = 0; i < 3; ++i) {
+        out.position[i] = v.position[0] * m[i] + v.position[1] * m[4 + i] + v.position[2] * m[8 + i] + m[12 + i];
+        n[i] = (v.normal[0] * c[0][i] + v.normal[1] * c[1][i] + v.normal[2] * c[2][i]) * sign;
+        t[i] = v.tangent[0] * m[i] + v.tangent[1] * m[4 + i] + v.tangent[2] * m[8 + i];
+    }
+    const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), tl = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+    for (int i = 0; i < 3; ++i) {
+        out.normal[i] = nl > 0 ? n[i] / nl : v.normal[i];
+        out.tangent[i] = tl > 0 ? t[i] / tl : v.tangent[i];
+    }
+    out.tangent[3] = v.tangent[3] * sign;
+    return out;
+}
+
+void PrintNodes(const dxm::Model& model)
+{
+    for (size_t i = 0; i < model.nodes.size(); ++i) {
+        const dxm::Node& n = model.nodes[i];
+        std::printf("node         %zu \"%s\" parent %d: move (%.4f, %.4f, %.4f), turn (%.4f, %.4f, %.4f, %.4f), scale (%.4f, %.4f, %.4f)\n", i, n.name.c_str(),
+                    n.parent == dxm::kNoNode ? -1 : int(n.parent), n.translation[0], n.translation[1], n.translation[2], n.rotation[0], n.rotation[1],
+                    n.rotation[2], n.rotation[3], n.scale[0], n.scale[1], n.scale[2]);
+    }
+    for (const dxm::Animation& a : model.animations) {
+        size_t keys = 0;
+        for (const dxm::Track& t : a.tracks) keys += t.times.size();
+        std::printf("animation    \"%s\": %.3f s, %zu moving nodes, %zu keys\n", a.name.c_str(), a.duration, a.tracks.size(), keys);
+        for (const dxm::Track& t : a.tracks) std::printf("  track      \"%s\": %zu keys\n", model.nodes[t.node].name.c_str(), t.times.size());
+    }
+}
+
+// `pose`: 16 floats per node from dxm::Pose, or null for a model without movable parts.
+void PrintObj(const dxm::Model& model, const float* pose)
 {
     size_t base = 1;
     for (const dxm::Mesh& m : model.meshes) {
         std::printf("o %s\n", m.name.c_str());
-        for (const dxm::Vertex& v : m.vertices)
+        for (dxm::Vertex v : m.vertices) {
+            if (pose && m.node != dxm::kNoNode) v = Posed(v, pose + size_t(m.node) * 16);
             std::printf("v %.9g %.9g %.9g\nvn %.9g %.9g %.9g\nvt %.9g %.9g\n# tangent %.9g %.9g %.9g %g\n", v.position[0], v.position[1], v.position[2],
                         v.normal[0], v.normal[1], v.normal[2], v.uv[0], v.uv[1], v.tangent[0], v.tangent[1], v.tangent[2], v.tangent[3]);
+        }
         for (const dxm::SubMesh& s : m.subMeshes) {
             std::printf("usemtl %s\n", model.materials[s.material].name.c_str());
             for (size_t i = s.indexStart; i < size_t(s.indexStart) + s.indexCount; i += 3) {
@@ -172,12 +216,14 @@ void PrintObj(const dxm::Model& model)
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) {
-        std::fputs("usage: dxmdump <file.fbx|file.glb> [--canon | --stats | --mesh | --obj [--keep-degenerate]] [--textures DIR] [--threads N] [--no-verify] [--repeat N]\n", stderr);
+        std::fputs("usage: dxmdump <file.fbx|file.glb> [--canon | --stats | --mesh | --obj [--keep-degenerate]] [--nodes] [--pose SECONDS|rest] [--textures DIR] [--threads N] [--no-verify] [--repeat N]\n", stderr);
         return 2;
     }
     bool canon = false, statsOnly = false, mesh = false, obj = false;
     dxm::ModelOptions modelOpt;
     int repeat = 1;
+    bool posed = false, atRest = false;
+    float poseTime = 0;
     LoadOptions opt;
     for (int i = 2; i < argc; ++i) {
         if (!std::wcscmp(argv[i], L"--canon")) canon = true;
@@ -185,6 +231,13 @@ int wmain(int argc, wchar_t** argv)
         else if (!std::wcscmp(argv[i], L"--mesh")) mesh = true;
         else if (!std::wcscmp(argv[i], L"--obj")) obj = true;
         else if (!std::wcscmp(argv[i], L"--keep-degenerate")) modelOpt.dropDegenerate = false;
+        else if (!std::wcscmp(argv[i], L"--nodes")) modelOpt.keepNodes = true;
+        else if (!std::wcscmp(argv[i], L"--pose") && i + 1 < argc) {
+            // with --obj: movable parts, written where the first animation puts them at that time
+            modelOpt.keepNodes = posed = true;
+            atRest = !std::wcscmp(argv[++i], L"rest");
+            poseTime = float(std::wcstod(argv[i], nullptr));
+        }
         else if (!std::wcscmp(argv[i], L"--textures") && i + 1 < argc) modelOpt.textureDirs.emplace_back(argv[++i]);
         else if (!std::wcscmp(argv[i], L"--no-verify")) opt.verifyChecksums = false;
         else if (!std::wcscmp(argv[i], L"--threads") && i + 1 < argc) opt.threads = unsigned(std::wcstoul(argv[++i], nullptr, 10));
@@ -208,13 +261,16 @@ int wmain(int argc, wchar_t** argv)
             loadMs = std::min(loadMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         if (obj) {
-            PrintObj(model);
+            std::vector<float> pose(model.nodes.size() * 16);
+            if (posed) dxm::Pose(model, atRest ? dxm::kRestPose : 0, poseTime, false, pose.data());
+            PrintObj(model, posed ? pose.data() : nullptr);
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
         dxm::LoadTextures(model, argv[1], modelOpt);
         const double textureMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         PrintMeshes(model, loadMs);
+        PrintNodes(model);
         if (!model.textures.empty()) std::printf("textures     %.3f ms\n", textureMs);
         return 0;
     }

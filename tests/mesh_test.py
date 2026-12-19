@@ -72,6 +72,9 @@ def write_fbx(path, top):
             return b"L" + struct.pack("<q", v)
         if isinstance(v, float):
             return b"D" + struct.pack("<d", v)
+        if isinstance(v, tuple):  # (type letter, values): the array types a plain list cannot name
+            raw = struct.pack(f"<{len(v[1])}{'q' if v[0] == 'l' else v[0]}", *v[1])
+            return v[0].encode() + struct.pack("<III", len(v[1]), 0, len(raw)) + raw
         t = "d" if isinstance(v[0], float) else "i"
         raw = struct.pack(f"<{len(v)}{t}", *v)
         z = zlib.compress(raw)
@@ -266,13 +269,13 @@ def synthetic(exe, tmp):
     print("synthetic cases: ok")
 
 
-def check_model(exe, path):
+def check_model(exe, path, *opts):
     root = read_fbx(path)
     objects = {o[1][0]: o for o in child(root, "Objects")[2]}
     links = [c[1] for c in child(root, "Connections")[2] if c[1][0] == b"OO"]
     parent = {c[1]: c[2] for c in links if c[1] in objects and objects[c[1]][0] == "Model"}
     unit_scale = p70(child(root, "GlobalSettings"), "UnitScaleFactor", 1.0) * 0.01
-    meshes = iter(convert(exe, path, "--keep-degenerate"))
+    meshes = iter(convert(exe, path, "--keep-degenerate", *opts))
     total = polygons = agree = 0
 
     for mid, model in objects.items():
@@ -349,7 +352,7 @@ def check_model(exe, path):
                 assert close(area_vector(part), want, 1e-5 * scale * size + 1e-12), (area_vector(part), want)
         assert pos == len(tris), "extra triangles"
     assert next(meshes, None) is None, "extra meshes"
-    print(f"{os.path.basename(path)}: ok, {polygons} polygons, {total} triangles, "
+    print(f"{os.path.basename(path)}{' ' + ' '.join(opts) if opts else ''}: ok, {polygons} polygons, {total} triangles, "
           f"{100 * agree / total:.2f}% face the same way as their normals")
 
 
@@ -360,3 +363,5 @@ if __name__ == "__main__":
         synthetic(exe, tmp)
     for p in sys.argv[2:]:
         check_model(exe, p)
+        # as movable parts put back where they rest, the model must be the same one
+        check_model(exe, p, "--pose", "rest")

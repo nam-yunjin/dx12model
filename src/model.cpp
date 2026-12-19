@@ -4,6 +4,8 @@
 
 #include "mesh_builder.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -12,7 +14,7 @@
 namespace dxm {
 namespace {
 using fbx::Document;
-using fbx::Node;
+using FbxNode = fbx::Node;
 using fbx::Property;
 using fbx::Span;
 using namespace detail;
@@ -51,30 +53,30 @@ Affine InverseRotation(const Affine& r)
     return t;
 }
 
-const Node* FindP(const Document& doc, const Node& object, std::string_view name)
+const FbxNode* FindP(const Document& doc, const FbxNode& object, std::string_view name)
 {
-    const Node* props = doc.FindChild(object, "Properties70");
+    const FbxNode* props = doc.FindChild(object, "Properties70");
     if (!props) return nullptr;
-    for (const Node* p = doc.FirstChild(*props); p; p = doc.NextSibling(*p))
+    for (const FbxNode* p = doc.FirstChild(*props); p; p = doc.NextSibling(*p))
         if (const Property* n = doc.Prop(*p, 0); n && n->AsString() == name) return p;
     return nullptr;
 }
 
-double PDouble(const Document& doc, const Node& object, std::string_view name, double fallback)
+double PDouble(const Document& doc, const FbxNode& object, std::string_view name, double fallback)
 {
-    const Node* p = FindP(doc, object, name);
+    const FbxNode* p = FindP(doc, object, name);
     const Property* v = p ? doc.Prop(*p, 4) : nullptr;
     return v ? v->AsDouble(fallback) : fallback;
 }
 
-V3 PVec(const Document& doc, const Node& object, std::string_view name, V3 fallback = {})
+V3 PVec(const Document& doc, const FbxNode& object, std::string_view name, V3 fallback = {})
 {
-    const Node* p = FindP(doc, object, name);
+    const FbxNode* p = FindP(doc, object, name);
     if (!p || p->propCount < 7) return fallback;
     return {doc.Prop(*p, 4)->AsDouble(), doc.Prop(*p, 5)->AsDouble(), doc.Prop(*p, 6)->AsDouble()};
 }
 
-std::string ObjectName(const Document& doc, const Node& n)
+std::string ObjectName(const Document& doc, const FbxNode& n)
 {
     const Property* p = doc.Prop(n, 1);
     std::string_view s = p ? p->AsString() : std::string_view{};
@@ -83,19 +85,107 @@ std::string ObjectName(const Document& doc, const Node& n)
 
 // Translation * RotationOffset * RotationPivot * Pre * R * Post^-1 * RotationPivot^-1
 //             * ScalingOffset * ScalingPivot * S * ScalingPivot^-1
-Affine LocalTransform(const Document& doc, const Node& model)
+struct Lcl {
+    V3 translation, rotation, scaling; // rotation in degrees
+};
+
+Lcl LclValues(const Document& doc, const FbxNode& model)
 {
-    const V3 rp = PVec(doc, model, "RotationPivot"), sp = PVec(doc, model, "ScalingPivot");
-    return Translate(PVec(doc, model, "Lcl Translation") + PVec(doc, model, "RotationOffset") + rp) *
-           Rotate(PVec(doc, model, "PreRotation")) *
-           Rotate(PVec(doc, model, "Lcl Rotation"), int64_t(PDouble(doc, model, "RotationOrder", 0))) *
-           InverseRotation(Rotate(PVec(doc, model, "PostRotation"))) *
-           Translate(PVec(doc, model, "ScalingOffset") + sp - rp) *
-           Scale(PVec(doc, model, "Lcl Scaling", {1, 1, 1})) * Translate(sp * -1.0);
+    return {PVec(doc, model, "Lcl Translation"), PVec(doc, model, "Lcl Rotation"), PVec(doc, model, "Lcl Scaling", {1, 1, 1})};
 }
 
+Affine LocalTransform(const Document& doc, const FbxNode& model, const Lcl& v)
+{
+    const V3 rp = PVec(doc, model, "RotationPivot"), sp = PVec(doc, model, "ScalingPivot");
+    return Translate(v.translation + PVec(doc, model, "RotationOffset") + rp) *
+           Rotate(PVec(doc, model, "PreRotation")) *
+           Rotate(v.rotation, int64_t(PDouble(doc, model, "RotationOrder", 0))) *
+           InverseRotation(Rotate(PVec(doc, model, "PostRotation"))) *
+           Translate(PVec(doc, model, "ScalingOffset") + sp - rp) *
+           Scale(v.scaling) * Translate(sp * -1.0);
+}
+
+Affine LocalTransform(const Document& doc, const FbxNode& model) { return LocalTransform(doc, model, LclValues(doc, model)); }
+
+// Inverse of a transform without translation.
+Affine InverseLinear(const Affine& a)
+{
+    const V3 c0 = a.Col(0), c1 = a.Col(1), c2 = a.Col(2);
+    const double s = 1 / a.Det();
+    const V3 r[3] = {Cross(c1, c2) * s, Cross(c2, c0) * s, Cross(c0, c1) * s};
+    Affine out;
+    for (int i = 0; i < 3; ++i) {
+        out.m[i][0] = r[i].x; out.m[i][1] = r[i].y; out.m[i][2] = r[i].z;
+    }
+    return out;
+}
+
+// Splits a transform into scale, then rotation, then translation. Exact for what a node holds:
+// a rotation of an axis-aligned scale.
+void Decompose(const Affine& m, float* translation, float* rotation, float* scale)
+{
+    V3 c[3] = {m.Col(0), m.Col(1), m.Col(2)};
+    double s[3];
+    for (int i = 0; i < 3; ++i) {
+        s[i] = std::sqrt(Dot(c[i], c[i]));
+        if (!(s[i] > 1e-30) || !std::isfinite(s[i])) { // a flattened axis: any direction will do
+            s[i] = 0;
+            c[i] = {};
+        } else {
+            c[i] = c[i] * (1 / s[i]);
+        }
+    }
+    if (m.Det() < 0) { // a mirror cannot be a rotation, so it goes into the scale
+        s[0] = -s[0];
+        c[0] = c[0] * -1.0;
+    }
+    for (int i = 0; i < 3; ++i)
+        if (s[i] == 0) c[i] = Cross(c[(i + 1) % 3], c[(i + 2) % 3]);
+    const double r[3][3] = {{c[0].x, c[1].x, c[2].x}, {c[0].y, c[1].y, c[2].y}, {c[0].z, c[1].z, c[2].z}};
+    double q[4];
+    const double trace = r[0][0] + r[1][1] + r[2][2];
+    if (trace > 0) {
+        const double k = std::sqrt(trace + 1) * 2;
+        q[3] = k / 4; q[0] = (r[2][1] - r[1][2]) / k; q[1] = (r[0][2] - r[2][0]) / k; q[2] = (r[1][0] - r[0][1]) / k;
+    } else {
+        const int i = r[0][0] > r[1][1] ? (r[0][0] > r[2][2] ? 0 : 2) : (r[1][1] > r[2][2] ? 1 : 2), j = (i + 1) % 3, k3 = (i + 2) % 3;
+        const double k = std::sqrt(std::max(0.0, 1 + r[i][i] - r[j][j] - r[k3][k3])) * 2;
+        q[i] = k / 4; q[3] = (r[k3][j] - r[j][k3]) / k; q[j] = (r[j][i] + r[i][j]) / k; q[k3] = (r[k3][i] + r[i][k3]) / k;
+    }
+    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; ++i) rotation[i] = length > 0 && std::isfinite(length) ? float(q[i] / length) : (i == 3 ? 1.0f : 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        translation[i] = float(m.m[i][3]);
+        scale[i] = float(s[i]);
+    }
+}
+
+// One curve of an animation: a value over time. FBX counts time in ticks.
+constexpr double kTicksPerSecond = 46186158000.0;
+struct Curve {
+    Span<int64_t> times;
+    Span<float> values;
+    Span<double> wide; // some exporters write the values as doubles
+
+    size_t Size() const { return std::min(times.size, std::max(values.size, wide.size)); }
+    double Value(size_t i) const { return values.size ? double(values[i]) : wide[i]; }
+    // Straight line between keys. Tangents are not read, which is exact for baked animation.
+    double At(int64_t time, double fallback) const
+    {
+        const size_t n = Size();
+        if (!n) return fallback;
+        const size_t next = size_t(std::upper_bound(times.data, times.data + n, time) - times.data);
+        if (next == 0) return Value(0);
+        if (next == n) return Value(n - 1);
+        // as doubles: the times of a damaged file can be far enough apart to overflow an integer
+        const double span = double(times[next]) - double(times[next - 1]);
+        const double f = span > 0 ? (double(time) - double(times[next - 1])) / span : 0;
+        return Value(next - 1) + (Value(next) - Value(next - 1)) * f;
+    }
+};
+
 // Offset that applies to the mesh attached to a node but not to the node's children.
-Affine GeometricTransform(const Document& doc, const Node& model)
+Affine GeometricTransform(const Document& doc, const FbxNode& model)
 {
     return Translate(PVec(doc, model, "GeometricTranslation")) * Rotate(PVec(doc, model, "GeometricRotation")) *
            Scale(PVec(doc, model, "GeometricScaling", {1, 1, 1}));
@@ -106,7 +196,7 @@ Affine AxisConversion(const Document& doc, double unitsPerMeter)
     int64_t axis[3] = {0, 1, 2};
     double sign[3] = {1, 1, 1};
     double cmPerUnit = 1.0;
-    if (const Node* gs = doc.FindChild(doc.Root(), "GlobalSettings")) {
+    if (const FbxNode* gs = doc.FindChild(doc.Root(), "GlobalSettings")) {
         static const char* const kAxis[3] = {"CoordAxis", "UpAxis", "FrontAxis"};
         static const char* const kSign[3] = {"CoordAxisSign", "UpAxisSign", "FrontAxisSign"};
         int64_t a[3];
@@ -155,9 +245,9 @@ struct Layer {
     }
 };
 
-Layer::Mapping ParseMapping(const Document& doc, const Node& element)
+Layer::Mapping ParseMapping(const Document& doc, const FbxNode& element)
 {
-    const Node* n = doc.FindChild(element, "MappingInformationType");
+    const FbxNode* n = doc.FindChild(element, "MappingInformationType");
     const Property* p = n ? doc.Prop(*n, 0) : nullptr;
     const std::string_view s = p ? p->AsString() : std::string_view{};
     if (s == "ByPolygonVertex") return Layer::PolygonVertex;
@@ -167,16 +257,16 @@ Layer::Mapping ParseMapping(const Document& doc, const Node& element)
     return Layer::None;
 }
 
-const Property* ChildProp(const Document& doc, const Node& n, std::string_view name)
+const Property* ChildProp(const Document& doc, const FbxNode& n, std::string_view name)
 {
-    const Node* c = doc.FindChild(n, name);
+    const FbxNode* c = doc.FindChild(n, name);
     return c ? doc.Prop(*c, 0) : nullptr;
 }
 
-Layer ReadLayer(const Document& doc, const Node& geometry, const char* element, const char* values, const char* indices)
+Layer ReadLayer(const Document& doc, const FbxNode& geometry, const char* element, const char* values, const char* indices)
 {
     Layer l;
-    const Node* e = doc.FindChild(geometry, element);
+    const FbxNode* e = doc.FindChild(geometry, element);
     if (!e) return l;
     const Property* v = ChildProp(doc, *e, values);
     if (!v || v->AsDoubles().empty()) return l;
@@ -250,7 +340,8 @@ struct MeshBuilder {
     Model& out;
     MeshAssembler& assembler;
 
-    void Build(const Node& geometry, const std::string& name, const Affine& world, const std::vector<uint32_t>& materials)
+    // `flip`: the mesh will be drawn through a transform that mirrors, which `world` does not include.
+    void Build(const FbxNode& geometry, const std::string& name, const Affine& world, const std::vector<uint32_t>& materials, bool flip = false)
     {
         const Property* vp = ChildProp(doc, geometry, "Vertices");
         const Property* ip = ChildProp(doc, geometry, "PolygonVertexIndex");
@@ -265,10 +356,11 @@ struct MeshBuilder {
         // FBX front faces are counter-clockwise, Direct3D's are clockwise. Mirroring the space moves the
         // viewer along with the mesh, so the on-screen order stays counter-clockwise and has to be swapped.
         // A node with negative scale mirrors once more and cancels that out.
-        const bool swapWinding = det < 0;
+        const bool swapWinding = (det < 0) != flip;
         const NormalMatrix toWorldNormal(world);
 
         TriangleList list;
+        list.mirroredLater = flip;
         std::vector<V3>& points = list.points;
         points.resize(pointCount);
         for (size_t i = 0; i < pointCount; ++i) points[i] = world.Point({src[i * 3], src[i * 3 + 1], src[i * 3 + 2]});
@@ -277,7 +369,7 @@ struct MeshBuilder {
         const Layer uvs = ReadLayer(doc, geometry, "LayerElementUV", "UV", "UVIndex");
         Layer::Mapping matMapping = Layer::None;
         Span<int32_t> matIds;
-        if (const Node* e = doc.FindChild(geometry, "LayerElementMaterial")) {
+        if (const FbxNode* e = doc.FindChild(geometry, "LayerElementMaterial")) {
             matMapping = ParseMapping(doc, *e);
             if (const Property* p = ChildProp(doc, *e, "Materials")) matIds = p->AsInt32s();
         }
@@ -347,16 +439,16 @@ struct MeshBuilder {
 void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
 {
     out = {};
-    const Node* objects = doc.FindChild(doc.Root(), "Objects");
-    const Node* connections = doc.FindChild(doc.Root(), "Connections");
+    const FbxNode* objects = doc.FindChild(doc.Root(), "Objects");
+    const FbxNode* connections = doc.FindChild(doc.Root(), "Connections");
     if (!objects || !connections) {
         out.warnings.push_back({"", "file has no Objects or Connections section", 1});
         return;
     }
 
-    std::unordered_map<int64_t, const Node*> byId;
+    std::unordered_map<int64_t, const FbxNode*> byId;
     std::unordered_map<int64_t, uint32_t> materialIndex;
-    for (const Node* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
+    for (const FbxNode* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
         const Property* id = doc.Prop(*o, 0);
         if (!id || !id->IsInteger()) continue;
         byId[id->AsInt()] = o;
@@ -381,13 +473,21 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
 
     struct Links {
         int64_t parent = 0;
-        std::vector<const Node*> geometry;
+        std::vector<const FbxNode*> geometry;
         std::vector<uint32_t> materials;
     };
     std::unordered_map<int64_t, Links> models;
     std::vector<std::pair<uint32_t, int64_t>> diffuseLinks, alphaLinks;
-    std::unordered_map<int64_t, const Node*> videoOfTexture;
-    for (const Node* c = doc.FirstChild(*connections); c; c = doc.NextSibling(*c)) {
+    std::unordered_map<int64_t, const FbxNode*> videoOfTexture;
+    // animation: stack -> layers -> curve nodes -> (model, which of T/R/S) and three curves
+    struct CurveNode {
+        int64_t model = 0;
+        int channel = -1;
+        const FbxNode* curves[3] = {};
+    };
+    std::unordered_map<int64_t, std::vector<int64_t>> layersOfStack, curveNodesOfLayer;
+    std::unordered_map<int64_t, CurveNode> curveNodes;
+    for (const FbxNode* c = doc.FirstChild(*connections); c; c = doc.NextSibling(*c)) {
         if (c->propCount < 3) continue;
         const std::string_view kind = doc.Prop(*c, 0)->AsString();
         const int64_t childId = doc.Prop(*c, 1)->AsInt(), parentId = doc.Prop(*c, 2)->AsInt();
@@ -405,13 +505,30 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             alphaLinks.push_back({materialIndex[parentId], childId});
         } else if (kind == "OO" && child->second->name == "Video" && parent->second->name == "Texture") {
             videoOfTexture[parentId] = child->second;
+        } else if (!options.keepNodes) {
+            continue;
+        } else if (kind == "OO" && child->second->name == "AnimationLayer" && parent->second->name == "AnimationStack") {
+            layersOfStack[parentId].push_back(childId);
+        } else if (kind == "OO" && child->second->name == "AnimationCurveNode" && parent->second->name == "AnimationLayer") {
+            curveNodesOfLayer[parentId].push_back(childId);
+        } else if (kind == "OP" && c->propCount > 3 && child->second->name == "AnimationCurveNode" && parent->second->name == "Model") {
+            const std::string_view what = doc.Prop(*c, 3)->AsString();
+            const int channel = what == "Lcl Translation" ? 0 : what == "Lcl Rotation" ? 1 : what == "Lcl Scaling" ? 2 : -1;
+            if (channel >= 0) {
+                curveNodes[childId].model = parentId;
+                curveNodes[childId].channel = channel;
+            }
+        } else if (kind == "OP" && c->propCount > 3 && child->second->name == "AnimationCurve" && parent->second->name == "AnimationCurveNode") {
+            const std::string_view what = doc.Prop(*c, 3)->AsString();
+            const int axis = what == "d|X" ? 0 : what == "d|Y" ? 1 : what == "d|Z" ? 2 : -1;
+            if (axis >= 0) curveNodes[parentId].curves[axis] = child->second;
         }
     }
 
     std::unordered_map<std::string, uint32_t> textureIndex;
     // Index into out.textures of the image a Texture node shows, or kNoTexture; `add` appends it if it is new.
     const auto textureOf = [&](int64_t textureId, bool add) {
-        const Node& node = *byId[textureId];
+        const FbxNode& node = *byId[textureId];
         const Property* file = ChildProp(doc, node, "RelativeFilename");
         if (!file || file->AsString().empty()) file = ChildProp(doc, node, "FileName");
         const auto video = videoOfTexture.find(textureId);
@@ -440,24 +557,70 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
     for (Material& m : out.materials) m.detectAlpha = options.detectAlpha && m.diffuseTexture != kNoTexture && m.alphaMode == AlphaMode::Opaque;
 
     const Affine axes = AxisConversion(doc, options.unitsPerMeter);
+    // In the output space a node's placement relative to its parent is axes * local * axes^-1.
+    const Affine axesInverse = InverseLinear(axes);
+    std::unordered_map<int64_t, uint32_t> nodeIndex;
+    if (options.keepNodes) {
+        const auto parentOf = [&](int64_t id) {
+            const auto it = models.find(id);
+            return it != models.end() && byId.count(it->second.parent) && byId[it->second.parent]->name == "Model" ? it->second.parent : 0;
+        };
+        std::vector<int64_t> chain;
+        for (const FbxNode* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
+            const Property* idProp = doc.Prop(*o, 0);
+            if (o->name != "Model" || !idProp || !idProp->IsInteger()) continue;
+            // parents first, so that a parent always has the smaller index
+            chain.clear();
+            for (int64_t id = idProp->AsInt(); id != 0 && !nodeIndex.count(id); id = parentOf(id)) {
+                if (chain.size() == 256) {
+                    out.warnings.push_back({ObjectName(doc, *o), "node hierarchy is cyclic", 1});
+                    chain.clear();
+                    break;
+                }
+                chain.push_back(id);
+            }
+            for (size_t i = chain.size(); i-- > 0;) {
+                const FbxNode& model = *byId[chain[i]];
+                dxm::Node node;
+                node.name = ObjectName(doc, model);
+                const int64_t parent = parentOf(chain[i]);
+                if (parent != 0) node.parent = nodeIndex[parent];
+                Decompose(axes * LocalTransform(doc, model) * axesInverse, node.translation, node.rotation, node.scale);
+                nodeIndex[chain[i]] = uint32_t(out.nodes.size());
+                out.nodes.push_back(std::move(node));
+            }
+        }
+    }
+
     MeshAssembler assembler(out);
     MeshBuilder builder{doc, options, out, assembler};
-    for (const Node* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
+    for (const FbxNode* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
         const Property* idProp = doc.Prop(*o, 0);
         if (o->name != "Model" || !idProp) continue;
         const auto it = models.find(idProp->AsInt());
         if (it == models.end() || it->second.geometry.empty()) continue;
 
         const std::string name = ObjectName(doc, *o);
+        if (const auto kept = nodeIndex.find(idProp->AsInt()); kept != nodeIndex.end()) {
+            // the vertices stay relative to the node; Pose supplies the rest
+            bool mirrored = false; // at rest; an animation that turns a part inside out is not followed
+            for (uint32_t n = kept->second; n != kNoNode; n = out.nodes[n].parent)
+                mirrored ^= out.nodes[n].scale[0] * out.nodes[n].scale[1] * out.nodes[n].scale[2] < 0;
+            const size_t first = out.meshes.size();
+            for (const FbxNode* g : it->second.geometry)
+                builder.Build(*g, name, axes * GeometricTransform(doc, *o), it->second.materials, mirrored);
+            for (size_t i = first; i < out.meshes.size(); ++i) out.meshes[i].node = kept->second;
+            continue;
+        }
         Affine world = LocalTransform(doc, *o) * GeometricTransform(doc, *o);
-        const Node* node = o;
+        const FbxNode* node = o;
         int64_t parent = it->second.parent;
         for (int depth = 0; parent != 0; ++depth) {
             if (depth == 256) {
                 out.warnings.push_back({name, "node hierarchy is cyclic", 1});
                 break;
             }
-            const Node* p = byId[parent];
+            const FbxNode* p = byId[parent];
             const V3 s = PVec(doc, *p, "Lcl Scaling", {1, 1, 1});
             if (FindP(doc, *node, "InheritType") && PDouble(doc, *node, "InheritType", 1) != 1 && (s.x != s.y || s.y != s.z))
                 out.warnings.push_back({name, "unsupported InheritType under a non-uniformly scaled parent", 1});
@@ -467,7 +630,112 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             parent = up == models.end() ? 0 : up->second.parent;
         }
         world = axes * world;
-        for (const Node* g : it->second.geometry) builder.Build(*g, name, world, it->second.materials);
+        for (const FbxNode* g : it->second.geometry) builder.Build(*g, name, world, it->second.materials);
+    }
+
+    // Animations. Each animated node gets one track with a key wherever any of its curves has one.
+    for (const FbxNode* o = doc.FirstChild(*objects); options.keepNodes && o; o = doc.NextSibling(*o)) {
+        const Property* idProp = doc.Prop(*o, 0);
+        if (o->name != "AnimationStack" || !idProp) continue;
+        const auto layers = layersOfStack.find(idProp->AsInt());
+        if (layers == layersOfStack.end()) continue;
+        Animation animation;
+        animation.name = ObjectName(doc, *o);
+        if (layers->second.size() > 1) out.warnings.push_back({animation.name, "only the first animation layer is used", layers->second.size() - 1});
+
+        struct Animated {
+            const FbxNode* model = nullptr;
+            uint32_t node = 0;
+            double fallback[9];
+            Curve curves[9];
+        };
+        std::vector<Animated> animated;
+        std::unordered_map<int64_t, size_t> animatedOf;
+        int64_t begin = INT64_MAX, end = INT64_MIN;
+        for (int64_t curveNodeId : curveNodesOfLayer[layers->second[0]]) {
+            const auto cn = curveNodes.find(curveNodeId);
+            if (cn == curveNodes.end() || cn->second.channel < 0) continue;
+            const auto node = nodeIndex.find(cn->second.model);
+            if (node == nodeIndex.end()) continue;
+            const auto slot = animatedOf.emplace(cn->second.model, animated.size());
+            if (slot.second) {
+                Animated a;
+                a.model = byId[cn->second.model];
+                a.node = node->second;
+                const Lcl rest = LclValues(doc, *a.model);
+                const V3 v[3] = {rest.translation, rest.rotation, rest.scaling};
+                for (int i = 0; i < 3; ++i) {
+                    a.fallback[i * 3] = v[i].x; a.fallback[i * 3 + 1] = v[i].y; a.fallback[i * 3 + 2] = v[i].z;
+                }
+                animated.push_back(a);
+            }
+            Animated& a = animated[slot.first->second];
+            static const char* const kAxis[3] = {"d|X", "d|Y", "d|Z"};
+            for (int axis = 0; axis < 3; ++axis) {
+                const int i = cn->second.channel * 3 + axis;
+                // the value an axis keeps when it has no curve of its own
+                a.fallback[i] = PDouble(doc, *byId[curveNodeId], kAxis[axis], a.fallback[i]);
+                const FbxNode* curve = cn->second.curves[axis];
+                if (!curve) continue;
+                const Property* times = ChildProp(doc, *curve, "KeyTime");
+                const Property* values = ChildProp(doc, *curve, "KeyValueFloat");
+                if (!times || !values) continue;
+                a.curves[i] = {times->AsInt64s(), values->AsFloats(), values->AsDoubles()};
+                for (size_t k = 0; k < a.curves[i].Size(); ++k) {
+                    begin = std::min(begin, a.curves[i].times[k]);
+                    end = std::max(end, a.curves[i].times[k]);
+                }
+            }
+        }
+        if (animated.empty()) continue;
+        if (begin > end) begin = end = 0;
+        animation.duration = float((double(end) - double(begin)) / kTicksPerSecond);
+
+        std::vector<int64_t> times, samples;
+        size_t budget = 1u << 20; // keys the whole animation may hold, so a damaged file cannot ask for the moon
+        for (const Animated& a : animated) {
+            times.clear();
+            for (const Curve& c : a.curves) times.insert(times.end(), c.times.data, c.times.data + c.Size());
+            std::sort(times.begin(), times.end());
+            times.erase(std::unique(times.begin(), times.end()), times.end());
+            if (times.empty()) times.push_back(begin);
+
+            const auto valuesAt = [&](int64_t time) {
+                double v[9];
+                for (int i = 0; i < 9; ++i) v[i] = a.curves[i].At(time, a.fallback[i]);
+                return Lcl{{v[0], v[1], v[2]}, {v[3], v[4], v[5]}, {v[6], v[7], v[8]}};
+            };
+            // Angles are blended as angles in the file but as quaternions in a track. The two agree
+            // only over a small turn, so a far turn between two keys gets keys in between.
+            samples.clear();
+            for (size_t k = 0; k < times.size() && samples.size() <= budget; ++k) {
+                samples.push_back(times[k]);
+                if (k + 1 == times.size()) break;
+                const V3 from = valuesAt(times[k]).rotation, to = valuesAt(times[k + 1]).rotation;
+                const double turn = std::max({std::abs(to.x - from.x), std::abs(to.y - from.y), std::abs(to.z - from.z)});
+                const double span = double(times[k + 1]) - double(times[k]);
+                const size_t steps = std::isfinite(turn) && span < 4e18 ? size_t(std::min(std::ceil(turn / 5.0), 4096.0)) : 1;
+                for (size_t s = 1; s < steps; ++s) samples.push_back(times[k] + int64_t(span * double(s) / double(steps)));
+            }
+            if (samples.size() > budget) {
+                out.warnings.push_back({animation.name, "animation has too many keys, the rest is left out", 1});
+                break;
+            }
+            budget -= samples.size();
+
+            Track track;
+            track.node = a.node;
+            track.times.resize(samples.size());
+            track.translations.resize(samples.size() * 3);
+            track.rotations.resize(samples.size() * 4);
+            track.scales.resize(samples.size() * 3);
+            for (size_t k = 0; k < samples.size(); ++k) {
+                track.times[k] = float((double(samples[k]) - double(begin)) / kTicksPerSecond);
+                Decompose(axes * LocalTransform(doc, *a.model, valuesAt(samples[k])) * axesInverse, &track.translations[k * 3], &track.rotations[k * 4], &track.scales[k * 3]);
+            }
+            animation.tracks.push_back(std::move(track));
+        }
+        if (!animation.tracks.empty()) out.animations.push_back(std::move(animation));
     }
 }
 

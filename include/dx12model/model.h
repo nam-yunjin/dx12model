@@ -38,6 +38,7 @@ struct Mesh {
     std::vector<uint32_t> indices; // triangle list
     std::vector<SubMesh> subMeshes;
     float boundsMin[3] = {}, boundsMax[3] = {};
+    uint32_t node = 0xFFFFFFFFu; // with ModelOptions::keepNodes: the node the vertices are relative to
 };
 
 constexpr uint32_t kNoTexture = 0xFFFFFFFFu;
@@ -76,10 +77,40 @@ struct Warning {
     size_t count = 0; // how many times it happened
 };
 
+constexpr uint32_t kNoNode = 0xFFFFFFFFu;
+
+// A part that can move on its own around its own origin, such as a wheel or the sails of a windmill.
+// Nodes exist only with ModelOptions::keepNodes. The rest pose is relative to the parent: scale,
+// then rotate, then move.
+struct Node {
+    std::string name;
+    uint32_t parent = kNoNode; // index into Model::nodes, always smaller than the node's own index
+    float translation[3] = {0, 0, 0};
+    float rotation[4] = {0, 0, 0, 1}; // quaternion x, y, z, w
+    float scale[3] = {1, 1, 1};
+};
+
+// How one node moves. Every key holds the node's whole placement relative to its parent, like Node does.
+struct Track {
+    uint32_t node = 0;
+    std::vector<float> times;        // seconds from the start of the animation, ascending
+    std::vector<float> translations; // 3 per key
+    std::vector<float> rotations;    // 4 per key
+    std::vector<float> scales;       // 3 per key
+};
+
+struct Animation {
+    std::string name;
+    float duration = 0; // seconds
+    std::vector<Track> tracks;
+};
+
 struct Model {
     std::vector<Mesh> meshes;
     std::vector<Material> materials;
     std::vector<Texture> textures;
+    std::vector<Node> nodes;           // empty without ModelOptions::keepNodes
+    std::vector<Animation> animations; // empty without ModelOptions::keepNodes
     std::vector<Warning> warnings;
 };
 
@@ -88,6 +119,9 @@ struct ModelOptions {
     bool dropDegenerate = true; // leave out zero-area triangles
     bool loadTextures = true;   // false: fill Model::textures but leave the images empty
     bool detectAlpha = true;    // FBX: cut holes where a colour texture is transparent, see Material::detectAlpha
+    // false: every mesh is placed in the model once and for all. true: the parts stay movable. Vertices
+    // are then relative to Mesh::node, and Pose says where each node is. FBX only for now.
+    bool keepNodes = false;
     std::vector<std::wstring> textureDirs; // extra folders to look for texture files in
 };
 
@@ -105,6 +139,14 @@ void BuildModel(const fbx::Document& doc, Model& out, const ModelOptions& option
 
 // Decodes the image of every entry in Model::textures. `modelFile` is where relative paths start from.
 void LoadTextures(Model& model, const std::wstring& modelFile, const ModelOptions& options = {});
+
+constexpr uint32_t kRestPose = 0xFFFFFFFFu;
+
+// Where every node is, `seconds` into Model::animations[animation] or at rest for kRestPose. Writes 16
+// floats per node, laid out like XMFLOAT4X4 (the translation is in the last row), relative to the
+// model: draw a mesh with out[mesh.node] * the model's own world matrix. With `loop`, time past the
+// end starts over; without it the last key is held. Does not allocate.
+void Pose(const Model& model, uint32_t animation, float seconds, bool loop, float* out);
 
 // One attribute of every vertex as an array of its own, for engines that keep a vertex buffer per
 // attribute. `out` must have room for Mesh::vertices.size() times 3, 3, 4 and 2 floats.
