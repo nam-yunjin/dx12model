@@ -552,6 +552,19 @@ def shader(view, reference):
                 assert differing <= 20 and max(abs(a - b) for a, b in zip(gpu, cpu)) <= 2, f"{name} at {seconds} s: {differing} pixels differ between the shader and the CPU"
                 worst = max(worst, differing)
             print(f"{name}: ok, the shader bends it as the CPU does, at most {worst} pixels apart")
+            # Everything the panel can switch on, and the panel itself, without a complaint from the debug layer.
+            shot, panel = os.path.join(tmp, "shot.bmp"), os.path.join(tmp, "panel.png")
+            plain = subprocess.run([view, path, "--shot", shot, "--time", "1.3"], capture_output=True, timeout=120)
+            assert plain.returncode == 0
+            with open(shot, "rb") as f:
+                before = f.read()
+            for opts in (["--grid", "--bones"], ["--axes"], ["--wire", "--uv"], ["--no-texture", "--only", "0"]):
+                r = subprocess.run([view, path, "--shot", shot, "--panel-shot", panel, "--time", "1.3", "--debug", *opts], capture_output=True, timeout=120)
+                assert r.returncode == 0, f"{name} {opts}: {r.stdout.decode(errors='replace')} {r.stderr.decode(errors='replace')}"
+                with open(shot, "rb") as f:
+                    assert f.read() != before, f"{name}: {opts} changes nothing in the picture"
+                assert os.path.getsize(panel) > 5000, f"{name}: the panel is empty"
+            print(f"{name}: ok, grid, axes, skeleton, wireframe, UV squares and the panel are drawn")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ would rather link a library.
 | `examples/moving_parts.cpp` | parts that move on their own, with the animation read from the file |
 | `examples/bending_mesh.cpp` | meshes that bend: the matrices a skinning shader needs, and the same on the CPU |
 | `tools/dxmview.cpp` | a complete D3D12 viewer: upload, textures, all three transparency modes, animated parts, skinning shader |
+| `tools/miniui.h` | the viewer's panel: buttons, sliders and lists drawn with Direct2D, which is part of Windows |
 
 ## Status
 
@@ -180,6 +181,24 @@ build\dxmview.exe model.fbx --shot a.bmp --time 0.5 # a picture of the animation
 build\dxmdump.exe model.fbx --mesh     # converted meshes, warnings, timing; --nodes adds the parts and animations
 build\dxmdump.exe model.fbx            # raw node tree
 ```
+
+## Viewer
+
+`dxmview` shows what a game will get from a file, and what the library had to say about it. Export from Blender,
+drop the file on the window, look; export again and press F5. Started with a double click, it asks for a file.
+
+| In the panel | |
+|---|---|
+| Numbers | meshes, draw calls, triangles, vertices, textures loaded, time to read the file, memory on the GPU |
+| View | lit, normals, UV squares, without textures; wireframe; a grid on the ground; the axes; the skeleton |
+| Animation | which one plays, a time bar to drag, pause, speed |
+| Warnings | everything in `Model::warnings`: a texture that was not found, weights that were dropped |
+| Meshes | click one to see it alone, with its materials, their transparency mode and textures |
+
+Keys: Space play and pause, 1 to 4 the view, W wireframe, G grid, A axes, B skeleton, O open another file, F5 read the file again, Esc close.
+The same switches exist on the command line (`--grid --axes --bones --wire --uv --no-texture --only N`) together with
+`--shot`, and `--panel-shot out.png` saves the panel, so both can be checked without a window. The panel is
+`tools/miniui.h`, some 200 lines on Direct2D and DirectWrite: the viewer has no third-party dependency either.
 
 `test.ps1` runs these, and the mesh and GLB tests once more through `dxm::LoadMemory`:
 

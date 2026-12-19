@@ -3,22 +3,34 @@
 #include <windows.h>
 
 #include "dx12model/dx12.h"
+#include "miniui.h"
 
 #include <DirectXMath.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <wincodec.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cwchar>
+#include <memory>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
 
 namespace {
-constexpr UINT kWidth = 1280, kHeight = 720, kFrames = 2;
+constexpr UINT kWidth = 1280, kHeight = 720, kFrames = 2, kPanel = 340;
 constexpr DXGI_FORMAT kColor = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_D32_FLOAT;
 
 const char kShader[] = R"(
@@ -48,10 +60,34 @@ float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
     float4 base = color * lerp(1, diffuseMap.Sample(wrap, i.uv), alpha.x);
     if (alpha.y >= 0) clip(base.a - alpha.y);
     float3 n = normalize(front ? i.normal : -i.normal);
-    if (lightMode.w > 0) return float4(n * 0.5 + 0.5, 1);
+    if (lightMode.w > 1.5) { // how the texture is laid out: eight squares to one turn of the UVs, tinted by where they are
+        float2 square = floor(i.uv * 8);
+        return float4(lerp(float3(0.16, 0.16, 0.18), float3(frac(i.uv), 0.9), fmod(abs(square.x + square.y), 2)), 1);
+    }
+    if (lightMode.w > 0.5) return float4(n * 0.5 + 0.5, 1);
     float3 light = lerp(float3(0.22, 0.22, 0.26), float3(0.42, 0.45, 0.52), n.y * 0.5 + 0.5) + 0.65 * saturate(dot(n, lightMode.xyz));
     return float4(pow(saturate(base.rgb * light), 1 / 2.2), lerp(1, base.a, alpha.z));
-})";
+}
+// The grid, the axes and the skeleton: coloured lines, already in model space.
+struct LineOut { float4 pos : SV_POSITION; float4 color : COLOR; };
+LineOut VSLine(float3 pos : POSITION, float4 color : COLOR) { LineOut o; o.pos = mul(float4(pos, 1), viewProj); o.color = color; return o; }
+float4 PSLine(LineOut i) : SV_TARGET { return i.color; }
+)";
+
+struct LineVertex {
+    XMFLOAT3 position;
+    XMFLOAT4 color;
+};
+constexpr UINT kMaxLineVertices = 1 << 16;
+
+// What the panel and the keys change about the picture.
+struct View {
+    int mode = 0; // 0 lit, 1 normals, 2 UV squares, 3 without textures
+    bool wire = false, grid = false, axes = false, bones = false, playing = true;
+    float speed = 1;
+    int only = -1; // the one mesh to draw, or -1 for all
+    bool reload = false, pick = false; // asked for: read the file again, choose another
+};
 
 struct Constants {
     XMFLOAT4X4 viewProj;
@@ -169,7 +205,13 @@ struct Renderer {
     ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, srvHeap;
     ComPtr<ID3D12Resource> color, depth;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso[2][2][2]; // [skinned][blended][double-sided]
+    ComPtr<ID3D12PipelineState> pso[2][2][2][2]; // [wireframe][skinned][blended][double-sided]
+    ComPtr<ID3D12PipelineState> linePso[2];      // [drawn over everything]
+    ComPtr<ID3D12PipelineState> thickPso;        // lines some pixels wide, as triangles, over everything
+    std::vector<LineVertex> thick;
+    ComPtr<ID3D12Resource> lines;                // rewritten each frame
+    LineVertex* linesMapped = nullptr;
+    float gridStep = 1;                          // metres between grid lines in the last frame drawn
     ComPtr<ID3D12Resource> bones;             // the joint matrices of every skinned mesh, rewritten each frame
     float* bonesMapped = nullptr;
     std::vector<UINT64> bonesOffset;          // per mesh, in bytes
@@ -190,6 +232,7 @@ struct Renderer {
         Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence");
         CreateTargets();
         CreatePipeline();
+        Check(list->Close(), "command list"); // closed between uses; Reset() opens it
     }
 
     ComPtr<ID3D12Resource> CreateTarget(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE& clear)
@@ -299,10 +342,51 @@ struct Renderer {
                 for (int skinned = 0; skinned < 2; ++skinned) {
                     d.VS = skinned ? D3D12_SHADER_BYTECODE{vsSkin->GetBufferPointer(), vsSkin->GetBufferSize()} : D3D12_SHADER_BYTECODE{vs->GetBufferPointer(), vs->GetBufferSize()};
                     d.InputLayout = skinned ? dxm::dx12::SkinInputLayout() : dxm::dx12::InputLayout();
-                    Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso[skinned][blended][doubleSided])), "CreateGraphicsPipelineState");
+                    for (int wire = 0; wire < 2; ++wire) {
+                        d.RasterizerState.FillMode = wire ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+                        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso[wire][skinned][blended][doubleSided])), "CreateGraphicsPipelineState");
+                    }
                 }
             }
         }
+
+        // Lines are blended and leave the depth buffer alone, like the glass they are drawn after.
+        static const D3D12_INPUT_ELEMENT_DESC kLine[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(LineVertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(LineVertex, color), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        const auto vsLine = Compile("VSLine", "vs_5_0"), psLine = Compile("PSLine", "ps_5_0");
+        d.VS = {vsLine->GetBufferPointer(), vsLine->GetBufferSize()};
+        d.PS = {psLine->GetBufferPointer(), psLine->GetBufferSize()};
+        d.InputLayout = {kLine, 2};
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        for (int over = 0; over < 2; ++over) {
+            d.DepthStencilState.DepthEnable = !over;
+            Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&linePso[over])), "CreateGraphicsPipelineState");
+        }
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&thickPso)), "CreateGraphicsPipelineState");
+        linesMapped = static_cast<LineVertex*>(CreateMapped(sizeof(LineVertex) * kMaxLineVertices, lines));
+    }
+
+    // A buffer the CPU writes every frame. It stays mapped: each frame is drawn and waited for before the next.
+    void* CreateMapped(UINT64 bytes, ComPtr<ID3D12Resource>& out)
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = bytes;
+        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&out)), "mapped buffer");
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        Check(out->Map(0, &noRead, &mapped), "mapped buffer map");
+        return mapped;
     }
 
     void CreateTextureViews(const dxm::dx12::GpuModel& gpu)
@@ -325,8 +409,7 @@ struct Renderer {
         }
     }
 
-    // Room for the joint matrices of every mesh that bends. The buffer stays mapped: each frame is drawn and
-    // waited for before the next one writes to it.
+    // Room for the joint matrices of every mesh that bends, for the model that is shown now.
     void CreateBones(const dxm::Model& model)
     {
         UINT64 bytes = 0;
@@ -336,18 +419,8 @@ struct Renderer {
             bonesOffset[i] = bytes;
             bytes += UINT64(model.skins[model.meshes[i].skin].joints.size()) * 64;
         }
-        if (!bytes) return;
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC d{};
-        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        d.Width = bytes;
-        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
-        d.SampleDesc.Count = 1;
-        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bones)), "bone buffer");
-        const D3D12_RANGE noRead{0, 0};
-        Check(bones->Map(0, &noRead, reinterpret_cast<void**>(&bonesMapped)), "bone buffer map");
+        bones.Reset();
+        bonesMapped = bytes ? static_cast<float*>(CreateMapped(bytes, bones)) : nullptr;
     }
 
     void Barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -383,7 +456,7 @@ struct Renderer {
     }
 
     // `pose`: 16 floats per node from dxm::Pose. `scene`: the box the camera frames.
-    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, bool normals, const float* pose, const Box& scene)
+    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, const View& view, const float* pose, const Box& scene)
     {
         const XMVECTOR lo = scene.lo, hi = scene.hi;
         const auto worldOf = [&](const dxm::Mesh& m) {
@@ -417,17 +490,17 @@ struct Renderer {
         for (size_t i = 0; i < model.meshes.size(); ++i)
             if (gpu.meshes[i].skinView.SizeInBytes) dxm::SkinMatrices(model, model.meshes[i].skin, pose, bonesMapped + bonesOffset[i] / 4);
         XMStoreFloat4x4(&c.viewProj, vp);
-        XMStoreFloat4(&c.lightMode, XMVectorSetW(XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0)), normals ? 1.0f : 0.0f));
+        XMStoreFloat4(&c.lightMode, XMVectorSetW(XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0)), view.mode == 1 ? 1.0f : view.mode == 2 ? 2.0f : 0.0f));
         const auto draw = [&](const dxm::SubMesh& s) {
             const dxm::Material& material = model.materials[s.material];
-            const bool textured = material.diffuseTexture != dxm::kNoTexture && gpu.textures[material.diffuseTexture];
+            const bool textured = view.mode != 3 && material.diffuseTexture != dxm::kNoTexture && gpu.textures[material.diffuseTexture];
             const bool blended = material.alphaMode == dxm::AlphaMode::Blend;
             c.color = XMFLOAT4(textured ? material.textureTint : material.diffuse);
             c.alpha = {textured ? 1.0f : 0.0f, material.alphaMode == dxm::AlphaMode::Mask ? material.alphaCutoff : -1.0f, blended ? 1.0f : 0.0f, 0};
             D3D12_GPU_DESCRIPTOR_HANDLE srv = srvHeap->GetGPUDescriptorHandleForHeapStart();
             if (textured) srv.ptr += UINT64(material.diffuseTexture + 1) * srvStep;
             list->SetGraphicsRootDescriptorTable(1, srv);
-            list->SetPipelineState(pso[skinned][blended][material.doubleSided].Get());
+            list->SetPipelineState(pso[view.wire][skinned][blended][material.doubleSided].Get());
             list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
             dxm::dx12::Draw(list.Get(), s);
         };
@@ -442,7 +515,9 @@ struct Renderer {
             skinned = gpu.meshes[i].skinView.SizeInBytes != 0;
             if (skinned) list->SetGraphicsRootShaderResourceView(2, bones->GetGPUVirtualAddress() + bonesOffset[i]);
         };
+        const auto shown = [&](size_t i) { return view.only < 0 || size_t(view.only) == i; };
         for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+            if (!shown(i)) continue;
             place(i);
             bool later = false;
             for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes) {
@@ -458,6 +533,91 @@ struct Renderer {
             place(i);
             for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes)
                 if (model.materials[s.material].alphaMode == dxm::AlphaMode::Blend) draw(s);
+        }
+
+        UINT count = 0;
+        const auto line = [&](XMVECTOR a, XMVECTOR b, const XMFLOAT4& tint) {
+            if (count + 2 > kMaxLineVertices) return;
+            XMStoreFloat3(&linesMapped[count].position, a);
+            linesMapped[count++].color = tint;
+            XMStoreFloat3(&linesMapped[count].position, b);
+            linesMapped[count++].color = tint;
+        };
+        if (view.grid) {
+            // On the ground (y = 0) under the model. A line every metre for something the size of a car; every 10 cm
+            // or 1 cm for a small thing, every 10 or 100 m for a large scene, so that there are always some to see.
+            float step = 1;
+            while (radius * 1.2f / step > 30) step *= 10;
+            while (radius * 1.2f / step < 3 && step > 0.0005f) step /= 10;
+            gridStep = step;
+            const float half = std::ceil(radius * 1.2f / step) * step;
+            const float cx = std::round(XMVectorGetX(center) / step) * step, cz = std::round(XMVectorGetZ(center) / step) * step;
+            for (float o = -half; o <= half + step * 0.5f; o += step) {
+                const XMFLOAT4 faint{1, 1, 1, std::fabs(std::remainder((o + cx) / step, 10.0f)) < 0.5f ? 0.34f : 0.14f};
+                line(XMVectorSet(cx + o, 0, cz - half, 0), XMVectorSet(cx + o, 0, cz + half, 0), faint);
+                line(XMVectorSet(cx - half, 0, cz + o, 0), XMVectorSet(cx + half, 0, cz + o, 0), faint);
+            }
+        }
+        const UINT gridCount = count;
+        // A line `pixels` wide: a strip of two triangles turned towards the camera. D3D12 draws lines one pixel wide.
+        thick.clear();
+        const float pixel = 2 * std::tan(XMConvertToRadians(20)) / float(kHeight); // the size of a pixel, one unit from the eye
+        const auto wide = [&](XMVECTOR a, XMVECTOR b, const XMFLOAT4& tint, float pixels) {
+            const auto side = [&](XMVECTOR p) {
+                return XMVector3Normalize(XMVector3Cross(b - a, eye - p)) * (XMVectorGetX(XMVector3Length(eye - p)) * pixel * pixels * 0.5f);
+            };
+            const XMVECTOR sa = side(a), sb = side(b), corners[6] = {a - sa, a + sa, b + sb, a - sa, b + sb, b - sb};
+            for (XMVECTOR corner : corners) {
+                LineVertex v;
+                XMStoreFloat3(&v.position, corner);
+                v.color = tint;
+                thick.push_back(v);
+            }
+        };
+        if (view.axes) { // from the origin of the file: X red, Y green (up), Z blue
+            const float arm = radius * 0.3f;
+            wide(XMVectorZero(), XMVectorSet(arm, 0, 0, 0), {0.95f, 0.25f, 0.25f, 1}, 4);
+            wide(XMVectorZero(), XMVectorSet(0, arm, 0, 0), {0.30f, 0.85f, 0.30f, 1}, 4);
+            wide(XMVectorZero(), XMVectorSet(0, 0, arm, 0), {0.30f, 0.50f, 1.00f, 1}, 4);
+        }
+        if (view.bones) {
+            // Every joint joined to the one it hangs from. Without a skeleton, the moving parts are shown the same way.
+            std::vector<char> joint(model.nodes.size(), model.skins.empty());
+            for (const dxm::Skin& skin : model.skins)
+                for (uint32_t node : skin.joints) joint[node] = 1;
+            const auto at = [&](size_t node) { return XMVectorSet(pose[node * 16 + 12], pose[node * 16 + 13], pose[node * 16 + 14], 0); };
+            const float mark = radius * 0.012f;
+            const XMFLOAT4 yellow{1.0f, 0.85f, 0.2f, 1};
+            for (size_t i = 0; i < model.nodes.size(); ++i) {
+                if (!joint[i]) continue;
+                const uint32_t parent = model.nodes[i].parent;
+                if (parent != dxm::kNoNode && joint[parent]) wide(at(parent), at(i), yellow, 2.5f);
+                for (int axis = 0; axis < 3; ++axis) {
+                    const XMVECTOR d = XMVectorSet(axis == 0 ? mark : 0, axis == 1 ? mark : 0, axis == 2 ? mark : 0, 0);
+                    line(at(i) - d, at(i) + d, yellow);
+                }
+            }
+        }
+        const UINT wideCount = UINT(std::min(thick.size(), size_t(kMaxLineVertices - count)));
+        std::copy(thick.begin(), thick.begin() + wideCount, linesMapped + count);
+        if (count + wideCount) {
+            const D3D12_VERTEX_BUFFER_VIEW vbv{lines->GetGPUVirtualAddress(), UINT((count + wideCount) * sizeof(LineVertex)), UINT(sizeof(LineVertex))};
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+            list->IASetVertexBuffers(0, 1, &vbv);
+            list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
+            if (gridCount) {
+                list->SetPipelineState(linePso[0].Get());
+                list->DrawInstanced(gridCount, 1, 0, 0);
+            }
+            if (count > gridCount) {
+                list->SetPipelineState(linePso[1].Get());
+                list->DrawInstanced(count - gridCount, 1, gridCount, 0);
+            }
+            if (wideCount) {
+                list->SetPipelineState(thickPso.Get());
+                list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list->DrawInstanced(wideCount, 1, count, 0);
+            }
         }
         Barrier(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
@@ -536,21 +696,317 @@ void SaveShot(Renderer& r, const wchar_t* path)
     std::fclose(f);
 }
 
-void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const wchar_t* path, bool normals, Playback& play, const Box& scene)
+// One file, loaded and on the GPU. Kept on the heap: the playback points into the model.
+struct Scene {
+    std::wstring path;
+    dxm::Model model;
+    dxm::dx12::GpuModel gpu;
+    std::unique_ptr<Playback> play;
+    Box box;
+    double loadMs = 0;
+    size_t vertices = 0, triangles = 0, draws = 0, texturesLoaded = 0, joints = 0;
+};
+
+// Null and a reason in `error` if the file cannot be shown; what was shown before is then left as it was.
+// `cpuSkin`: bend on the CPU at `time` and show the result as a mesh that does not bend, for checking the shader.
+std::unique_ptr<Scene> Open(Renderer& r, const wchar_t* path, const dxm::ModelOptions& options, bool cpuSkin, float time, std::string& error)
 {
-    const auto started = std::chrono::steady_clock::now();
+    auto s = std::make_unique<Scene>();
+    s->path = path;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (const auto res = dxm::Load(path, s->model, options); !res) {
+        error = "error at byte " + std::to_string(res.offset) + ": " + res.error;
+        return nullptr;
+    }
+    s->loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("loaded in %.1f ms\n", s->loadMs);
+    for (const dxm::Warning& w : s->model.warnings) std::printf("warning: %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
+    if (s->model.meshes.empty()) {
+        error = "the file contains no meshes";
+        return nullptr;
+    }
+    s->play = std::make_unique<Playback>(s->model);
+    s->box = s->play->Reach();
+    if (cpuSkin) {
+        const float* p = s->play->At(time);
+        for (dxm::Mesh& m : s->model.meshes) {
+            if (m.skin == dxm::kNoSkin) continue;
+            m.vertices = s->play->Bent(m, p);
+            m.skin = dxm::kNoSkin;
+            m.influences.clear();
+        }
+    }
+
+    r.Reset();
+    Check(dxm::dx12::Upload(r.device.Get(), r.list.Get(), s->model, s->gpu), "Upload");
+    r.ExecuteAndWait();
+    s->gpu.ReleaseUploadBuffer();
+    r.CreateTextureViews(s->gpu);
+    r.CreateBones(s->model);
+    for (const dxm::Mesh& m : s->model.meshes) {
+        s->vertices += m.vertices.size();
+        s->triangles += m.indices.size() / 3;
+        s->draws += m.subMeshes.size();
+    }
+    for (const dxm::Skin& skin : s->model.skins) s->joints += skin.joints.size();
+    s->texturesLoaded = size_t(std::count_if(s->gpu.textures.begin(), s->gpu.textures.end(), [](const auto& t) { return t != nullptr; }));
+    std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(s->gpu.bytes) / 1048576.0, s->texturesLoaded, s->gpu.textures.size());
+    for (const dxm::Animation& a : s->model.animations) std::printf("animation \"%s\": %.2f s, %zu moving parts\n", a.name.c_str(), a.duration, a.tracks.size());
+    return s;
+}
+
+std::wstring Wide(const std::string& utf8)
+{
+    std::wstring out(size_t(MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), nullptr, 0)), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), int(utf8.size()), &out[0], int(out.size()));
+    return out;
+}
+
+std::string Narrow(const std::wstring& wide)
+{
+    std::string out(size_t(WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), nullptr, 0, nullptr, nullptr)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), int(wide.size()), &out[0], int(out.size()), nullptr, nullptr);
+    return out;
+}
+
+std::wstring Count(size_t n) // 1,234,567
+{
+    std::wstring s = std::to_wstring(n);
+    for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), L",");
+    return s;
+}
+
+std::wstring Fixed(double v, int digits)
+{
+    wchar_t buf[48];
+    std::swprintf(buf, 48, L"%.*f", digits, v);
+    return buf;
+}
+
+std::wstring FileName(const std::wstring& path)
+{
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+// The file dialog of Windows. Empty if it is closed without a choice.
+std::wstring PickFile(HWND owner)
+{
+    wchar_t path[1024] = L"";
+    OPENFILENAMEW o{};
+    o.lStructSize = sizeof o;
+    o.hwndOwner = owner;
+    o.lpstrFilter = L"Models (*.fbx, *.glb)\0*.fbx;*.glb\0All files\0*.*\0";
+    o.lpstrFile = path;
+    o.nMaxFile = 1024;
+    o.lpstrTitle = L"dxmview - open a model";
+    o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&o) ? path : L"";
+}
+
+// Everything in the panel. `seconds` is the clock of the animation; `error` is why the last file could not be shown.
+HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s, View& view, float& seconds, const std::string& error, float frameMs, float gridStep, bool& pick)
+{
+    const dxm::Model& model = s.model;
+    ui.Begin(target, float(kPanel), height);
+    ui.Heading(FileName(s.path));
+    ui.Columns(2);
+    if (ui.Button(L"Open...  (O)")) pick = true;
+    if (ui.Button(L"Read again  (F5)")) pick = false, view.reload = true;
+    ui.Label(L"or drop a file on the window", MiniUI::kDim);
+    if (!error.empty()) ui.Paragraph(Wide(error), MiniUI::kBad);
+
+    ui.Heading(L"Numbers");
+    ui.Label(L"Meshes", MiniUI::kText, Count(model.meshes.size()) + L" in " + Count(s.draws) + L" draw calls");
+    ui.Label(L"Triangles", MiniUI::kText, Count(s.triangles));
+    ui.Label(L"Vertices", MiniUI::kText, Count(s.vertices));
+    ui.Label(L"Materials", MiniUI::kText, Count(model.materials.size()));
+    ui.Label(L"Textures", MiniUI::kText, Count(s.texturesLoaded) + L" of " + Count(model.textures.size()) + L" loaded");
+    if (!model.nodes.empty()) ui.Label(L"Nodes", MiniUI::kText, Count(model.nodes.size()));
+    if (!model.skins.empty()) ui.Label(L"Skeletons", MiniUI::kText, Count(model.skins.size()) + L" with " + Count(s.joints) + L" joints");
+    ui.Label(L"Read in", MiniUI::kText, Fixed(s.loadMs, 1) + L" ms");
+    ui.Label(L"On the GPU", MiniUI::kText, Fixed(double(s.gpu.bytes) / 1048576.0, 2) + L" MB");
+    ui.Label(L"Frame", MiniUI::kText, Fixed(frameMs, 1) + L" ms");
+
+    ui.Heading(L"View");
+    static const wchar_t* const kModes[] = {L"Lit", L"Normals", L"UV", L"No texture"};
+    ui.Columns(4);
+    for (int i = 0; i < 4; ++i)
+        if (ui.Button(kModes[i], view.mode == i)) view.mode = i;
+    ui.Columns(4);
+    if (ui.Button(L"Wireframe", view.wire)) view.wire = !view.wire;
+    if (ui.Button(L"Grid", view.grid)) view.grid = !view.grid;
+    if (ui.Button(L"Axes", view.axes)) view.axes = !view.axes;
+    if (ui.Button(L"Skeleton", view.bones)) view.bones = !view.bones;
+    if (view.grid) ui.Label(L"Grid lines are " + (gridStep < 0.999f ? Fixed(gridStep * 100, gridStep < 0.00999f ? 1 : 0) + L" cm" : Fixed(gridStep, 0) + L" m") + L" apart", MiniUI::kDim);
+    if (view.axes) ui.Label(L"Axes: X red, Y green (up), Z blue", MiniUI::kDim);
+
+    ui.Heading(L"Animation");
+    Playback& play = *s.play;
+    if (model.animations.empty()) ui.Label(L"The file has none", MiniUI::kDim);
+    for (size_t i = 0; i < model.animations.size(); ++i) {
+        const dxm::Animation& a = model.animations[i];
+        if (ui.Row(a.name.empty() ? L"animation " + std::to_wstring(i) : Wide(a.name), play.animation == i,
+                   Fixed(a.duration, 2) + L" s, " + Count(a.tracks.size()) + L" tracks"))
+            play.animation = uint32_t(i), seconds = 0;
+    }
+    if (!model.animations.empty()) {
+        if (ui.Row(L"rest pose", play.animation == dxm::kRestPose)) play.animation = dxm::kRestPose;
+        ui.Space(4);
+        const float duration = play.Duration();
+        float now = duration > 0 ? std::fmod(seconds, duration) : 0;
+        if (ui.Slider(L"Time  " + Fixed(now, 2) + L" / " + Fixed(duration, 2) + L" s", now, 0, duration)) seconds = now;
+        ui.Columns(2);
+        if (ui.Button(view.playing ? L"Pause  (Space)" : L"Play  (Space)", !view.playing)) view.playing = !view.playing;
+        ui.Slider(L"Speed  x" + Fixed(view.speed, 2), view.speed, 0, 2);
+    }
+
+    ui.Heading(L"Warnings  " + Count(model.warnings.size()));
+    if (model.warnings.empty()) ui.Label(L"None", MiniUI::kDim);
+    for (const dxm::Warning& w : model.warnings)
+        ui.Paragraph(Wide((w.source.empty() ? std::string() : w.source + ": ") + w.message + " (" + std::to_string(w.count) + ")"), MiniUI::kWarn);
+
+    ui.Heading(L"Meshes  " + Count(model.meshes.size()));
+    if (ui.Row(L"all of them", view.only < 0)) view.only = -1;
+    for (size_t i = 0; i < model.meshes.size(); ++i) {
+        const dxm::Mesh& m = model.meshes[i];
+        const std::wstring kind = m.skin != dxm::kNoSkin ? L"  bends" : m.node != dxm::kNoNode && !model.animations.empty() ? L"  part" : L"";
+        if (ui.Row(m.name.empty() ? L"(no name)" : Wide(m.name), view.only == int(i), Count(m.indices.size() / 3) + L" tris" + kind)) view.only = view.only == int(i) ? -1 : int(i);
+        if (view.only != int(i)) continue;
+        for (const dxm::SubMesh& sub : m.subMeshes) { // what the chosen mesh is made of
+            const dxm::Material& material = model.materials[sub.material];
+            const wchar_t* mode = material.alphaMode == dxm::AlphaMode::Blend ? L"blend" : material.alphaMode == dxm::AlphaMode::Mask ? L"mask" : L"opaque";
+            ui.Label(L"    " + (material.name.empty() ? std::wstring(L"(default)") : Wide(material.name)), MiniUI::kText,
+                     std::wstring(mode) + (material.doubleSided ? L", two sides" : L""));
+            if (material.diffuseTexture == dxm::kNoTexture) continue;
+            const dxm::Texture& texture = model.textures[material.diffuseTexture];
+            const bool loaded = s.gpu.textures[material.diffuseTexture] != nullptr;
+            ui.Label(L"        " + FileName(texture.file.empty() ? Wide(texture.path) : texture.file) + (loaded ? L"" : L"  (not loaded)"), loaded ? MiniUI::kDim : MiniUI::kWarn);
+        }
+    }
+    return ui.End();
+}
+
+// The panel as a picture, for looking at it without a window.
+void SavePanel(MiniUI& ui, Scene& s, View& view, float seconds, float gridStep, const wchar_t* path)
+{
+    Check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "CoInitializeEx");
+    {
+        ComPtr<IWICImagingFactory> wic;
+        Check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)), "WIC");
+        ComPtr<IWICBitmap> bitmap;
+        Check(wic->CreateBitmap(kPanel, kHeight, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap), "WIC bitmap");
+        ComPtr<ID2D1RenderTarget> target;
+        const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        Check(ui.factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target), "panel target");
+        Check(DrawPanel(ui, target.Get(), float(kHeight), s, view, seconds, {}, 0, gridStep, view.pick), "panel");
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+        Check(wic->CreateStream(&stream), "WIC stream");
+        Check(stream->InitializeFromFilename(path, GENERIC_WRITE), "panel file");
+        Check(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder), "PNG encoder");
+        Check(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache), "PNG encoder");
+        Check(encoder->CreateNewFrame(&frame, nullptr), "PNG frame");
+        Check(frame->Initialize(nullptr), "PNG frame");
+        Check(frame->SetSize(kPanel, kHeight), "PNG frame");
+        Check(frame->SetPixelFormat(&format), "PNG frame");
+        Check(frame->WriteSource(bitmap.Get(), nullptr), "PNG frame");
+        Check(frame->Commit(), "PNG frame");
+        Check(encoder->Commit(), "PNG encoder");
+    }
+    CoUninitialize();
+}
+
+// What the windows pass on to the loop.
+struct Shell {
+    HWND main = nullptr, panel = nullptr;
+    MiniUI ui;
+    View view;
+    std::wstring dropped; // a file to show instead
+} g_shell;
+
+LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    View& view = g_shell.view;
+    switch (msg) {
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) DestroyWindow(g_shell.main);
+        else if (wp == VK_SPACE) view.playing = !view.playing;
+        else if (wp == VK_F5) view.reload = true;
+        else if (wp == 'O') view.pick = true;
+        else if (wp == 'G') view.grid = !view.grid;
+        else if (wp == 'A') view.axes = !view.axes;
+        else if (wp == 'B') view.bones = !view.bones;
+        else if (wp == 'W') view.wire = !view.wire;
+        else if (wp >= '1' && wp <= '4') view.mode = int(wp - '1');
+        return 0;
+    case WM_MOUSEWHEEL: { // goes to the window with the keyboard, wherever the mouse is
+        POINT p{short(LOWORD(lp)), short(HIWORD(lp))};
+        ScreenToClient(g_shell.panel, &p);
+        const float turns = float(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA;
+        if (p.x >= 0) g_shell.ui.input.wheel += turns;
+        else g_camera.zoom = std::clamp(g_camera.zoom * std::pow(1.15f, turns), 0.05f, 100.0f);
+        return 0;
+    }
+    case WM_DROPFILES: {
+        wchar_t path[1024];
+        if (DragQueryFileW(reinterpret_cast<HDROP>(wp), 0, path, 1024)) g_shell.dropped = path;
+        DragFinish(reinterpret_cast<HDROP>(wp));
+        return 0;
+    }
+    case WM_DESTROY:
+        if (hwnd == g_shell.main) PostQuitMessage(0);
+        return 0;
+    }
+    return hwnd == g_shell.main ? DefWindowProcW(hwnd, msg, wp, lp) : WndProc(hwnd, msg, wp, lp); // the 3D view: the camera
+}
+
+LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    MiniUI::Input& in = g_shell.ui.input;
+    switch (msg) {
+    case WM_MOUSEMOVE: in.x = float(short(LOWORD(lp))), in.y = float(short(HIWORD(lp))); return 0;
+    case WM_LBUTTONDOWN: in.x = float(short(LOWORD(lp))), in.y = float(short(HIWORD(lp))), in.down = true; SetCapture(hwnd); return 0;
+    case WM_LBUTTONUP: in.down = false; ReleaseCapture(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_DROPFILES: return SendMessageW(g_shell.main, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void RunWindow(Renderer& r, std::unique_ptr<Scene> scene, const dxm::ModelOptions& options, float seconds)
+{
+    const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc{};
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.lpfnWndProc = MainProc;
     wc.lpszClassName = L"dxmview";
     RegisterClassW(&wc);
-    RECT rc{0, 0, LONG(kWidth), LONG(kHeight)};
+    wc.lpszClassName = L"dxmview.view";
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = PanelProc;
+    wc.lpszClassName = L"dxmview.panel";
+    RegisterClassW(&wc);
+
+    // The picture is drawn at 1280 x 720. On a screen that has no room for it and the panel, it is shown smaller.
     const DWORD style = WS_OVERLAPPEDWINDOW & ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+    RECT frame{0, 0, 0, 0}, desk{0, 0, LONG(kWidth + kPanel), LONG(kHeight)};
+    AdjustWindowRect(&frame, style, FALSE);
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &desk, 0);
+    const LONG roomW = (desk.right - desk.left) - (frame.right - frame.left) - LONG(kPanel), roomH = (desk.bottom - desk.top) - (frame.bottom - frame.top);
+    const UINT viewW = UINT(std::clamp(std::min(roomW, roomH * 16 / 9), LONG(320), LONG(kWidth))), viewH = viewW * 9 / 16;
+    RECT rc{0, 0, LONG(viewW + kPanel), LONG(viewH)};
     AdjustWindowRect(&rc, style, FALSE);
-    const std::wstring title = std::wstring(L"dxmview - ") + path;
-    HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
-                              rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);
+    const auto title = [&] { return L"dxmview - " + scene->path; };
+    g_shell.main = CreateWindowW(L"dxmview", title().c_str(), style | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+                                 nullptr, nullptr, instance, nullptr);
+    const HWND view = CreateWindowW(L"dxmview.view", nullptr, WS_CHILD | WS_VISIBLE, 0, 0, viewW, viewH, g_shell.main, nullptr, instance, nullptr);
+    g_shell.panel = CreateWindowW(L"dxmview.panel", nullptr, WS_CHILD | WS_VISIBLE, viewW, 0, kPanel, viewH, g_shell.main, nullptr, instance, nullptr);
+    for (HWND window : {g_shell.main, view, g_shell.panel}) DragAcceptFiles(window, TRUE);
+    ShowWindow(g_shell.main, SW_SHOW);
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = kWidth;
@@ -560,11 +1016,23 @@ void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& 
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = kFrames;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Scaling = DXGI_SCALING_STRETCH; // to the size of the view, when that is smaller
     ComPtr<IDXGISwapChain1> sc1;
     ComPtr<IDXGISwapChain3> swap;
-    Check(r.factory->CreateSwapChainForHwnd(r.queue.Get(), hwnd, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
+    Check(r.factory->CreateSwapChainForHwnd(r.queue.Get(), view, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
     Check(sc1.As(&swap), "IDXGISwapChain3");
 
+    ComPtr<ID2D1HwndRenderTarget> panel;
+    const auto createPanel = [&] { // not waiting for the screen: the 3D view already does
+        Check(g_shell.ui.factory->CreateHwndRenderTarget(D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(), 96, 96),
+                                                         D2D1::HwndRenderTargetProperties(g_shell.panel, D2D1::SizeU(kPanel, viewH), D2D1_PRESENT_OPTIONS_IMMEDIATELY), &panel),
+              "panel target");
+    };
+    createPanel();
+
+    std::string error;
+    float frameMs = 0;
+    auto last = std::chrono::steady_clock::now();
     for (MSG msg{};;) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) {
@@ -574,8 +1042,34 @@ void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& 
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        if (g_shell.view.pick) {
+            g_shell.view.pick = false;
+            g_shell.ui.input.down = false; // the dialog takes the mouse; the button is not held any more
+            g_shell.dropped = PickFile(g_shell.main);
+            last = std::chrono::steady_clock::now(); // the animation did not run meanwhile
+        }
+        if (!g_shell.dropped.empty() || g_shell.view.reload) {
+            const std::wstring path = g_shell.dropped.empty() ? scene->path : g_shell.dropped;
+            g_shell.dropped.clear();
+            g_shell.view.reload = false;
+            error.clear();
+            if (auto next = Open(r, path.c_str(), options, false, 0, error)) {
+                scene = std::move(next);
+                seconds = 0;
+                g_shell.view.only = -1;
+                SetWindowTextW(g_shell.main, title().c_str());
+            } else {
+                error = "Cannot show " + Narrow(FileName(path)) + ": " + error;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        frameMs += (dt * 1000 - frameMs) * 0.05f;
+        if (g_shell.view.playing) seconds += dt * g_shell.view.speed;
+
         r.Reset();
-        r.DrawScene(model, gpu, g_camera, normals, play.At(std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count()), scene);
+        r.DrawScene(scene->model, scene->gpu, g_camera, g_shell.view, scene->play->At(seconds), scene->box);
         ComPtr<ID3D12Resource> back;
         Check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "GetBuffer");
         r.Barrier(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -583,24 +1077,35 @@ void RunWindow(Renderer& r, const dxm::Model& model, const dxm::dx12::GpuModel& 
         r.Barrier(back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         r.ExecuteAndWait();
         Check(swap->Present(1, 0), "Present");
+
+        if (DrawPanel(g_shell.ui, panel.Get(), float(viewH), *scene, g_shell.view, seconds, error, frameMs, r.gridStep, g_shell.view.pick) == D2DERR_RECREATE_TARGET) createPanel();
     }
 }
 }
 
 int wmain(int argc, wchar_t** argv)
 {
-    const wchar_t* shot = nullptr;
+    const wchar_t *shot = nullptr, *panelShot = nullptr;
     dxm::ModelOptions options;
-    bool normals = false, debug = false, cpuSkin = false, usage = argc < 2;
+    View& view = g_shell.view;
+    bool debug = false, cpuSkin = false, usage = false;
     float time = 0;
     options.keepNodes = true; // so that animated parts can move; a still model looks the same either way
     options.keepSkin = true;  // and meshes with a skeleton can bend
     for (int i = 2; i < argc; ++i) {
         const auto is = [&](const wchar_t* name) { return !std::wcscmp(argv[i], name); };
-        if (is(L"--normals")) normals = true;
+        if (is(L"--normals")) view.mode = 1;
+        else if (is(L"--uv")) view.mode = 2;
+        else if (is(L"--no-texture")) view.mode = 3;
+        else if (is(L"--wire")) view.wire = true;
+        else if (is(L"--grid")) view.grid = true;
+        else if (is(L"--axes")) view.axes = true;
+        else if (is(L"--bones")) view.bones = true;
         else if (is(L"--debug")) debug = true;
         else if (is(L"--cpu-skin")) cpuSkin = true;
         else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
+        else if (is(L"--panel-shot") && i + 1 < argc) panelShot = argv[++i];
+        else if (is(L"--only") && i + 1 < argc) view.only = _wtoi(argv[++i]);
         else if (is(L"--textures") && i + 1 < argc) options.textureDirs.emplace_back(argv[++i]);
         else if (is(L"--yaw") && i + 1 < argc) g_camera.yaw = float(_wtof(argv[++i]));
         else if (is(L"--pitch") && i + 1 < argc) g_camera.pitch = std::clamp(float(_wtof(argv[++i])), -89.0f, 89.0f);
@@ -609,55 +1114,43 @@ int wmain(int argc, wchar_t** argv)
         else usage = true;
     }
     if (usage) {
-        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--time SECONDS] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug] [--cpu-skin]\n", stderr);
+        std::fputs("usage: dxmview [file.fbx|file.glb] [--textures DIR] [--time SECONDS] [--yaw DEG] [--pitch DEG] [--zoom F]\n"
+                   "               [--normals | --uv | --no-texture] [--wire] [--grid] [--axes] [--bones] [--only MESH]\n"
+                   "               [--shot out.bmp] [--panel-shot out.png] [--cpu-skin] [--debug]\n"
+                   "without a file, a dialog asks for one\n"
+                   "in the window: drag to turn, wheel to zoom, drop a file or press O to show another, F5 to read it again,\n"
+                   "               Space play/pause, 1-4 view, W wireframe, G grid, A axes, B skeleton, Esc to close\n", stderr);
         return 2;
     }
 
-    dxm::Model model;
-    const auto t0 = std::chrono::steady_clock::now();
-    if (const auto res = dxm::Load(argv[1], model, options); !res) {
-        std::fprintf(stderr, "error at byte %zu: %s\n", res.offset, res.error.c_str());
-        return 1;
-    }
-    std::printf("loaded in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    for (const dxm::Warning& w : model.warnings) std::printf("warning: %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
-    if (model.meshes.empty()) {
-        std::fputs("the file contains no meshes\n", stderr);
-        return 1;
-    }
-
-    Playback play(model);
-    const Box scene = play.Reach();
-    if (cpuSkin) {
-        // For checking the shader: bend on the CPU at the one moment that is drawn, and draw the result as a
-        // mesh that does not bend. The picture must be the one the shader makes.
-        const float* p = play.At(time);
-        for (dxm::Mesh& m : model.meshes) {
-            if (m.skin == dxm::kNoSkin) continue;
-            m.vertices = play.Bent(m, p);
-            m.skin = dxm::kNoSkin;
-            m.influences.clear();
-        }
-    }
+    // Started with a double click: ask which file.
+    const std::wstring first = argc < 2 ? PickFile(nullptr) : argv[1];
+    if (first.empty()) return 0;
 
     Renderer r;
     r.Init(debug);
-    dxm::dx12::GpuModel gpu;
-    Check(dxm::dx12::Upload(r.device.Get(), r.list.Get(), model, gpu), "Upload");
-    r.ExecuteAndWait();
-    gpu.ReleaseUploadBuffer();
-    r.CreateTextureViews(gpu);
-    r.CreateBones(model);
-    const auto loaded = std::count_if(gpu.textures.begin(), gpu.textures.end(), [](const auto& t) { return t != nullptr; });
-    std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(gpu.bytes) / 1048576.0, size_t(loaded), gpu.textures.size());
+    std::string error;
+    std::unique_ptr<Scene> scene = Open(r, first.c_str(), options, cpuSkin, time, error);
+    if (!scene) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+    }
+    if (view.only >= int(scene->model.meshes.size())) view.only = -1;
+    if (!g_shell.ui.Init()) {
+        std::fputs("Direct2D is not available\n", stderr);
+        return 1;
+    }
 
-    for (const dxm::Animation& a : model.animations) std::printf("animation \"%s\": %.2f s, %zu moving parts\n", a.name.c_str(), a.duration, a.tracks.size());
-    if (shot) {
-        r.Reset();
-        r.DrawScene(model, gpu, g_camera, normals, play.At(time), scene);
-        SaveShot(r, shot);
+    if (shot || panelShot) {
+        if (shot) {
+            r.Reset();
+            r.DrawScene(scene->model, scene->gpu, g_camera, view, scene->play->At(time), scene->box);
+            SaveShot(r, shot);
+        }
+        if (panelShot) SavePanel(g_shell.ui, *scene, view, time, r.gridStep, panelShot);
     } else {
-        RunWindow(r, model, gpu, argv[1], normals, play, scene);
+        view.grid = view.axes = true; // in the window the ground and the axes are shown until G and A turn them off
+        RunWindow(r, std::move(scene), options, time);
     }
     if (debug) {
         const UINT64 bad = r.ReportDebugMessages();
