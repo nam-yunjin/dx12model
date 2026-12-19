@@ -372,6 +372,137 @@ def damaged_glb(exe, tmp):
     print(f"damaged GLB animations: ok, {runs} runs without a crash, {loaded} of them loaded")
 
 
+SKIN_FAULTS = ("skin", "joint", "weights", "bent vertex")  # what cpp14_test.exe says when a skin is not well formed
+
+
+def well_formed(exe, path, what):
+    """Whatever the file says, a skin that is handed out has to be usable: joints that exist, weights that add up
+    to 1, bent vertices that are numbers. cpp14_test.exe checks that; its other complaints do not count here."""
+    api = os.path.join(os.path.dirname(exe), "cpp14_test.exe")
+    if not os.path.exists(api):
+        return
+    r = subprocess.run([api, path], capture_output=True, timeout=60)
+    text = r.stdout.decode(errors="replace").lower()  # "keepSkin gives different meshes" counts too
+    assert r.returncode in (0, 1) and not any(f in text for f in SKIN_FAULTS), f"{what}: {r.returncode:#x} {text}"
+
+
+def damaged_skin(exe, tmp):
+    """FBX skins with nonsense in them: weights that are not numbers, points and bones that do not exist, arrays
+    of the wrong length, links that go nowhere. Anything goes except a crash, a hang or a skin that cannot be used."""
+    import random
+    path = os.path.join(tmp, "damaged_skin.fbx")
+    rng = random.Random(23)
+    odd = [0.0, 1.0, -1.0, 0.5, 1e30, -1e30, float("inf"), float("nan"), 1e-30]
+    runs = skinned = 0
+    for _ in range(150):
+        root = Part("mesh", points=SQUARE, t=(1, 2, 3))
+        bones = [Part(f"bone{i}", None if i == 0 else None, t=(i, 0, 0), r=(0, 0, 30 * i)) for i in range(rng.randrange(1, 7))]
+        for i, b in enumerate(bones[1:], 1):
+            b.parent = bones[rng.randrange(i)]
+            if rng.random() < 0.5:
+                b.animate("R", 2, [(0, 0), (1, 90)])
+        top = scene([root, *bones])
+        objects, links = top[1][2], top[2][2]
+        geometry = next(o[1][0] for o in objects if o[0] == "Geometry")
+        ids = {o[1][1].split(b"\0")[0].decode(): o[1][0] for o in objects if o[0] == "Model"}
+        skin = 5000
+        objects.append(("Deformer", [skin, b"\0\1Deformer", "Skin"], []))
+        links.append(("C", ["OO", skin, geometry], []))
+        damage = rng.random() < 0.8
+        for i, b in enumerate(bones):
+            n = rng.randrange(0, 5)
+            points = rng.sample(range(4), n)
+            weights = [rng.uniform(0.1, 1) for _ in points]
+            matrix = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -float(i), 0, 0, 1]
+            if damage and rng.random() < 0.4:
+                points = [rng.choice([0, 3, 4, -1, 2 ** 31 - 1, -2 ** 31]) for _ in range(rng.randrange(0, 9))]
+            if damage and rng.random() < 0.4:
+                weights = [rng.choice(odd) for _ in range(rng.randrange(0, 9))]
+            if damage and rng.random() < 0.3:
+                matrix = [rng.choice(odd) for _ in range(rng.choice([16, 16, 0, 7, 20]))]
+            cluster = 5001 + i
+            children = [("Indexes", [("i", points)], []), ("Weights", [("d", weights)], []), ("Transform", [("d", matrix)], []),
+                        ("TransformLink", [("d", matrix)], [])]
+            if damage and rng.random() < 0.2:
+                del children[rng.randrange(len(children))]
+            objects.append(("Deformer", [cluster, b"\0\1SubDeformer", "Cluster"], children))
+            links.append(("C", ["OO", cluster, skin], []))
+            if not (damage and rng.random() < 0.15):
+                links.append(("C", ["OO", ids[b.name], cluster], []))
+        if damage:
+            for c in links:
+                if rng.random() < 0.1:
+                    c[1][rng.choice([1, 2])] = rng.choice([o[1][0] for o in objects] + [0, 999999])
+        write_fbx(path, top)
+        for opts in (["--obj", "--pose", "0.5"], ["--mesh", "--skin"]):
+            r = subprocess.run([exe, path, *opts], capture_output=True, timeout=60)
+            assert r.returncode in (0, 1), f"crashed with {r.returncode:#x} on damaged skin {runs}"
+            runs += 1
+            skinned += b"joints" in r.stdout
+        well_formed(exe, path, f"damaged skin {runs}")
+    assert skinned > 20, f"only {skinned} of the damaged skins were read at all"
+    print(f"damaged skins: ok, {runs} runs without a crash, {skinned} with a skin")
+
+
+def damaged_skin_glb(exe, tmp):
+    """The same for GLB."""
+    import random
+    path = os.path.join(tmp, "damaged_skin.glb")
+    rng = random.Random(29)
+    odd = [0.0, 1.0, -1.0, 0.5, 1e30, float("inf"), float("nan")]
+    identity = [1.0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    runs = skinned = 0
+    for _ in range(150):
+        g = glb_test.quad()
+        count = rng.randrange(1, 6)
+        g.j["nodes"] = [{"name": "mesh", "mesh": 0, "skin": 0}] + [{"name": f"bone{i}", "translation": [i, 0, 0]} for i in range(count)]
+        for i in range(1, count):
+            g.j["nodes"][1 + rng.randrange(i)].setdefault("children", []).append(1 + i)
+        g.j["scenes"] = [{"nodes": [0, 1]}]
+        damage = rng.random() < 0.8
+        wrong = lambda chance: damage and rng.random() < chance
+        joints = [[rng.randrange(count) for _ in range(4)] for _ in range(4)]
+        weights = [[rng.uniform(0, 1) for _ in range(4)] for _ in range(4)]
+        if wrong(0.3):
+            joints = [[rng.choice([0, count, 255]) for _ in range(4)] for _ in range(rng.choice([4, 2, 9]))]
+        if wrong(0.3):
+            weights = [[rng.choice(odd) for _ in range(4)] for _ in range(rng.choice([4, 1, 7]))]
+        attributes = g.j["meshes"][0]["primitives"][0]["attributes"]
+        attributes["JOINTS_0"] = g.add(joints, "VEC4", rng.choice([5121, 5123]) if not wrong(0.1) else 5126)
+        attributes["WEIGHTS_0"] = g.add(weights, "VEC4") if not wrong(0.1) else g.add([[1, 2]] * 4, "VEC2")
+        if wrong(0.2):
+            attributes["JOINTS_1"], attributes["WEIGHTS_1"] = attributes["JOINTS_0"], attributes["WEIGHTS_0"]
+        if wrong(0.1):
+            del attributes[rng.choice(["JOINTS_0", "WEIGHTS_0"])]
+        inverse = [[rng.choice(odd) for _ in range(16)] if wrong(0.2) else identity for _ in range(count if not wrong(0.2) else rng.randrange(0, 9))]
+        g.j["skins"] = [{"joints": [1 + i for i in range(count)], "inverseBindMatrices": g.add(inverse, "MAT4") if inverse else 99}]
+        if wrong(0.2):
+            g.j["skins"][0]["joints"] = [rng.choice([0, 1, count, 99, -1]) for _ in range(rng.randrange(0, 8))]
+        if wrong(0.1):
+            del g.j["skins"][0]["inverseBindMatrices"]
+        if wrong(0.1):
+            g.j["nodes"][0]["skin"] = rng.choice([1, -1, 99])
+        if wrong(0.1):
+            g.j["nodes"][count].setdefault("children", []).append(1)  # the bones form a loop
+        if rng.random() < 0.5:
+            t = g.add([0, 1], "SCALAR")
+            g.j["animations"] = [{"samplers": [{"input": t, "output": g.add([[0, 0, 0, 1], [0, 0, 0.7071068, 0.7071068]], "VEC4")}],
+                                  "channels": [{"sampler": 0, "target": {"node": rng.randrange(1, count + 1), "path": "rotation"}}]}]
+        data = g.bytes()
+        if wrong(0.15):
+            data = data[:len(data) - rng.randrange(1, 120)]
+            data = data[:8] + (len(data)).to_bytes(4, "little") + data[12:]
+        open(path, "wb").write(data)
+        for opts in (["--obj", "--pose", "0.5"], ["--mesh", "--skin"]):
+            r = subprocess.run([exe, path, *opts], capture_output=True, timeout=60)
+            assert r.returncode in (0, 1), f"crashed with {r.returncode:#x} on damaged GLB skin {runs}"
+            runs += 1
+            skinned += b"joints" in r.stdout
+        well_formed(exe, path, f"damaged GLB skin {runs}")
+    assert skinned > 20, f"only {skinned} of the damaged GLB skins were read at all"
+    print(f"damaged GLB skins: ok, {runs} runs without a crash, {skinned} with a skin")
+
+
 def blender(exe, reference):
     data = json.load(open(reference, encoding="utf-8"))
     for name in data["files"]:
@@ -431,6 +562,8 @@ if __name__ == "__main__":
         synthetic_glb(exe, tmp)
         damaged(exe, tmp)
         damaged_glb(exe, tmp)
+        damaged_skin(exe, tmp)
+        damaged_skin_glb(exe, tmp)
     for ref in sys.argv[2:]:
         blender(exe, ref)
         view = os.path.join(os.path.dirname(exe), "dxmview.exe")

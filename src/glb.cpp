@@ -614,12 +614,13 @@ private:
         double total = 0;
         for (size_t k = 0; k < 4; ++k) {
             const double w = weights.Get(vertex, k), joint = joints.Get(vertex, k);
-            if (!(w > 0) || !(joint >= 0 && joint < double(skin.size()))) continue;
+            // the same weights count here as in InfluenceOf, or a mesh would differ with and without keepSkin
+            if (!(w > 0) || !std::isfinite(w) || !(joint >= 0 && joint < double(skin.size()))) continue;
             total += w;
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 4; ++c) blend.m[r][c] += skin[size_t(joint)].m[r][c] * w;
         }
-        if (!(total > 0)) return skin[0];
+        if (!(total > 0) || !std::isfinite(total)) return skin[0];
         for (auto& row : blend.m)
             for (double& x : row) x /= total;
         return blend;
