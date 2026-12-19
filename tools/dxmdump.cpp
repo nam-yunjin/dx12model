@@ -119,6 +119,7 @@ void PrintMeshes(const dxm::Model& model, double loadMs)
         std::printf("  triangles  %zu in %zu draw calls\n", m.indices.size() / 3, m.subMeshes.size());
         std::printf("  bounds     (%.3f, %.3f, %.3f) .. (%.3f, %.3f, %.3f) m\n", m.boundsMin[0], m.boundsMin[1], m.boundsMin[2],
                     m.boundsMax[0], m.boundsMax[1], m.boundsMax[2]);
+        if (m.skin != dxm::kNoSkin) std::printf("  skin       %zu joints\n", model.skins[m.skin].joints.size());
     }
     std::printf("materials    %zu\n", model.materials.size());
     for (const dxm::Material& m : model.materials) {
@@ -194,10 +195,20 @@ void PrintNodes(const dxm::Model& model)
 void PrintObj(const dxm::Model& model, const float* pose)
 {
     size_t base = 1;
+    std::vector<float> joints;
+    std::vector<dxm::Vertex> bent;
     for (const dxm::Mesh& m : model.meshes) {
         std::printf("o %s\n", m.name.c_str());
-        for (dxm::Vertex v : m.vertices) {
-            if (pose && m.node != dxm::kNoNode) v = Posed(v, pose + size_t(m.node) * 16);
+        const bool skinned = pose && m.skin != dxm::kNoSkin;
+        if (skinned) {
+            joints.resize(model.skins[m.skin].joints.size() * 16);
+            bent.resize(m.vertices.size());
+            dxm::SkinMatrices(model, m.skin, pose, joints.data());
+            dxm::SkinVertices(m, joints.data(), bent.data());
+        }
+        for (size_t i = 0; i < m.vertices.size(); ++i) {
+            dxm::Vertex v = skinned ? bent[i] : m.vertices[i];
+            if (pose && !skinned && m.node != dxm::kNoNode) v = Posed(v, pose + size_t(m.node) * 16);
             std::printf("v %.9g %.9g %.9g\nvn %.9g %.9g %.9g\nvt %.9g %.9g\n# tangent %.9g %.9g %.9g %g\n", v.position[0], v.position[1], v.position[2],
                         v.normal[0], v.normal[1], v.normal[2], v.uv[0], v.uv[1], v.tangent[0], v.tangent[1], v.tangent[2], v.tangent[3]);
         }
@@ -216,7 +227,7 @@ void PrintObj(const dxm::Model& model, const float* pose)
 int wmain(int argc, wchar_t** argv)
 {
     if (argc < 2) {
-        std::fputs("usage: dxmdump <file.fbx|file.glb> [--canon | --stats | --mesh | --obj [--keep-degenerate]] [--nodes] [--pose SECONDS|rest] [--textures DIR] [--threads N] [--no-verify] [--repeat N]\n", stderr);
+        std::fputs("usage: dxmdump <file.fbx|file.glb> [--canon | --stats | --mesh | --obj [--keep-degenerate]] [--nodes] [--skin] [--pose SECONDS|rest] [--textures DIR] [--threads N] [--no-verify] [--repeat N]\n", stderr);
         return 2;
     }
     bool canon = false, statsOnly = false, mesh = false, obj = false;
@@ -232,9 +243,10 @@ int wmain(int argc, wchar_t** argv)
         else if (!std::wcscmp(argv[i], L"--obj")) obj = true;
         else if (!std::wcscmp(argv[i], L"--keep-degenerate")) modelOpt.dropDegenerate = false;
         else if (!std::wcscmp(argv[i], L"--nodes")) modelOpt.keepNodes = true;
+        else if (!std::wcscmp(argv[i], L"--skin")) modelOpt.keepSkin = true;
         else if (!std::wcscmp(argv[i], L"--pose") && i + 1 < argc) {
             // with --obj: movable parts, written where the first animation puts them at that time
-            modelOpt.keepNodes = posed = true;
+            modelOpt.keepNodes = modelOpt.keepSkin = posed = true;
             atRest = !std::wcscmp(argv[++i], L"rest");
             poseTime = float(std::wcstod(argv[i], nullptr));
         }

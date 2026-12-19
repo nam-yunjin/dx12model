@@ -82,4 +82,56 @@ void Pose(const Model& model, uint32_t animation, float seconds, bool loop, floa
         std::copy(r, r + 16, m);
     }
 }
+
+void SkinMatrices(const Model& model, uint32_t skin, const float* pose, float* out)
+{
+    if (skin >= model.skins.size()) return;
+    const Skin& s = model.skins[skin];
+    for (size_t j = 0; j < s.joints.size(); ++j) {
+        float* m = out + j * 16;
+        if (s.joints[j] >= model.nodes.size() || s.inverseBind.size() < (j + 1) * 16) {
+            for (int i = 0; i < 16; ++i) m[i] = i % 5 == 0 ? 1.0f : 0.0f;
+            continue;
+        }
+        const float* a = &s.inverseBind[j * 16];
+        const float* p = pose + size_t(s.joints[j]) * 16;
+        for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col)
+                m[row * 4 + col] = a[row * 4] * p[col] + a[row * 4 + 1] * p[4 + col] + a[row * 4 + 2] * p[8 + col] + a[row * 4 + 3] * p[12 + col];
+    }
+}
+
+void SkinVertices(const Mesh& mesh, const float* skinMatrices, Vertex* out)
+{
+    const bool skinned = mesh.influences.size() == mesh.vertices.size();
+    for (size_t v = 0; v < mesh.vertices.size(); ++v) {
+        const Vertex& in = mesh.vertices[v];
+        out[v] = in;
+        if (!skinned) continue;
+        float m[16] = {};
+        for (int k = 0; k < 4; ++k) {
+            const float w = mesh.influences[v].weights[k];
+            const float* joint = skinMatrices + size_t(mesh.influences[v].joints[k]) * 16;
+            if (w != 0)
+                for (int i = 0; i < 16; ++i) m[i] += joint[i] * w;
+        }
+        // normals need the inverse transpose, which for a 3x3 is the cofactor matrix over the determinant
+        const float c[3][3] = {{m[5] * m[10] - m[6] * m[9], m[6] * m[8] - m[4] * m[10], m[4] * m[9] - m[5] * m[8]},
+                               {m[2] * m[9] - m[1] * m[10], m[0] * m[10] - m[2] * m[8], m[1] * m[8] - m[0] * m[9]},
+                               {m[1] * m[6] - m[2] * m[5], m[2] * m[4] - m[0] * m[6], m[0] * m[5] - m[1] * m[4]}};
+        const float sign = m[0] * c[0][0] + m[1] * c[0][1] + m[2] * c[0][2] < 0 ? -1.0f : 1.0f;
+        float n[3], t[3];
+        for (int i = 0; i < 3; ++i) {
+            out[v].position[i] = in.position[0] * m[i] + in.position[1] * m[4 + i] + in.position[2] * m[8 + i] + m[12 + i];
+            n[i] = (in.normal[0] * c[0][i] + in.normal[1] * c[1][i] + in.normal[2] * c[2][i]) * sign;
+            t[i] = in.tangent[0] * m[i] + in.tangent[1] * m[4 + i] + in.tangent[2] * m[8 + i];
+        }
+        const float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]), tl = std::sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
+        for (int i = 0; i < 3; ++i) {
+            if (nl > 0) out[v].normal[i] = n[i] / nl;
+            if (tl > 0) out[v].tangent[i] = t[i] / tl;
+        }
+        out[v].tangent[3] = in.tangent[3] * sign;
+    }
+}
 }

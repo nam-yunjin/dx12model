@@ -452,7 +452,7 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             alphaLinks.push_back({materialIndex[parentId], childId});
         } else if (kind == "OO" && child->second->name == "Video" && parent->second->name == "Texture") {
             videoOfTexture[parentId] = child->second;
-        } else if (!options.keepNodes) {
+        } else if (!KeepNodes(options)) {
             continue;
         } else if (kind == "OO" && child->second->name == "AnimationLayer" && parent->second->name == "AnimationStack") {
             layersOfStack[parentId].push_back(childId);
@@ -507,7 +507,7 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
     // In the output space a node's placement relative to its parent is axes * local * axes^-1.
     const Affine axesInverse = InverseLinear(axes);
     std::unordered_map<int64_t, uint32_t> nodeIndex;
-    if (options.keepNodes) {
+    if (KeepNodes(options)) {
         const auto parentOf = [&](int64_t id) {
             const auto it = models.find(id);
             return it != models.end() && byId.count(it->second.parent) && byId[it->second.parent]->name == "Model" ? it->second.parent : 0;
@@ -581,7 +581,7 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
     }
 
     // Animations. Each animated node gets one track with a key wherever any of its curves has one.
-    for (const FbxNode* o = doc.FirstChild(*objects); options.keepNodes && o; o = doc.NextSibling(*o)) {
+    for (const FbxNode* o = doc.FirstChild(*objects); KeepNodes(options) && o; o = doc.NextSibling(*o)) {
         const Property* idProp = doc.Prop(*o, 0);
         if (o->name != "AnimationStack" || !idProp) continue;
         const auto layers = layersOfStack.find(idProp->AsInt());

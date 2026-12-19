@@ -164,7 +164,7 @@ public:
         ReadNodes();
         for (size_t i : order_)
             if (const size_t mesh = root_["nodes"][i]["mesh"].AsIndex(); mesh < root_["meshes"].Size()) AddMesh(i, mesh);
-        if (options_.keepNodes) ReadAnimations();
+        if (KeepNodes(options_)) ReadAnimations();
     }
 
 private:
@@ -272,7 +272,7 @@ private:
         nodeOf_.assign(nodes.Size(), kNoNode);
         // The walk reaches a parent before its children, which is the order Model::nodes needs.
         const auto keep = [&](size_t i, uint32_t parent) {
-            if (!options_.keepNodes) return;
+            if (!KeepNodes(options_)) return;
             dxm::Node node;
             node.name = nodes[i]["name"].string;
             node.parent = parent;
@@ -329,6 +329,34 @@ private:
         return result;
     }
 
+    // Model::skins entry for a glTF skin, made on first use. kNoSkin if the skin cannot be used.
+    uint32_t SkinFor(size_t index)
+    {
+        if (skinOf_.empty()) skinOf_.assign(root_["skins"].Size(), UINT32_MAX - 1);
+        if (skinOf_[index] != UINT32_MAX - 1) return skinOf_[index];
+        skinOf_[index] = kNoSkin;
+        const Json &skin = root_["skins"][index], &joints = skin["joints"];
+        const Accessor inverse = Access(skin["inverseBindMatrices"], 16);
+        if (!joints.Size() || joints.Size() > 65535) return kNoSkin;
+        Skin result;
+        result.inverseBind.resize(joints.Size() * 16);
+        for (size_t i = 0; i < joints.Size(); ++i) {
+            const size_t node = joints[i].AsIndex();
+            if (node >= nodeOf_.size() || nodeOf_[node] == kNoNode) return kNoSkin;
+            Affine bind;
+            if (inverse && i < inverse.count)
+                for (size_t r = 0; r < 3; ++r)
+                    for (size_t c = 0; c < 4; ++c) bind.m[r][c] = inverse.Get(i, c * 4 + r);
+            result.joints.push_back(nodeOf_[node]);
+            ToFloat16(toOutput_ * bind * fromOutput_, &result.inverseBind[i * 16]);
+        }
+        for (float f : result.inverseBind)
+            if (!std::isfinite(f)) return kNoSkin;
+        skinOf_[index] = uint32_t(out_.skins.size());
+        out_.skins.push_back(std::move(result));
+        return skinOf_[index];
+    }
+
     void AddMesh(size_t nodeIndex, size_t meshIndex)
     {
         const Json &node = root_["nodes"][nodeIndex], &mesh = root_["meshes"][meshIndex];
@@ -337,30 +365,38 @@ private:
         if (name.empty()) name = "mesh " + std::to_string(meshIndex);
 
         std::vector<Affine> skin;
+        uint32_t kept = kNoSkin; // the skin, if the mesh is to stay bendable
         if (const size_t s = node["skin"].AsIndex(); s < root_["skins"].Size()) {
-            skin = SkinMatrices(root_["skins"][s]);
-            if (skin.empty()) Warn(name, "invalid skin ignored");
+            if (options_.keepSkin) kept = SkinFor(s);
+            if (kept == kNoSkin) skin = SkinMatrices(root_["skins"][s]);
+            if (kept == kNoSkin && skin.empty()) Warn(name, "invalid skin ignored");
         }
         // As for FBX, the output space is mirrored, so a node that does not mirror needs its winding swapped.
         // A skinned mesh is placed by its joints alone; the transform of its own node does not count.
-        const double det = (skin.empty() ? world_[nodeIndex] : skin[0]).Det();
+        const double det = (kept != kNoSkin ? toOutput_ : skin.empty() ? world_[nodeIndex] : skin[0]).Det();
         if (det == 0 || !std::isfinite(det)) return Warn(name, "node transform is singular, mesh skipped");
 
-        // A movable part keeps its vertices relative to the node. A skinned mesh is not one: it stays in its rest pose.
-        const bool movable = skin.empty() && nodeOf_[nodeIndex] != kNoNode;
+        // A movable part keeps its vertices relative to the node. A mesh that keeps its skin stays as it was bound,
+        // and one that does not is fixed in its rest pose.
+        const bool movable = kept == kNoSkin && skin.empty() && nodeOf_[nodeIndex] != kNoNode;
         TriangleList list;
         // the order of the corners is the one for the mesh in place, so seen from the node alone it can be the wrong way round
         list.mirroredLater = movable && (det < 0) != (toOutput_.Det() < 0);
         std::vector<uint32_t> materials;
-        size_t noUv = 0;
-        for (const Json& primitive : mesh["primitives"].items)
-            AddPrimitive(primitive, name, movable ? toOutput_ : world_[nodeIndex], skin, det < 0, list, materials, noUv);
+        size_t noUv = 0, extraJoints = 0;
+        const size_t jointCount = kept != kNoSkin ? out_.skins[kept].joints.size() : 0;
+        for (const Json& primitive : mesh["primitives"].items) {
+            if (jointCount && primitive["attributes"]["JOINTS_1"].Exists()) ++extraJoints;
+            AddPrimitive(primitive, name, movable || jointCount ? toOutput_ : world_[nodeIndex], skin, det < 0, list, materials, noUv, jointCount);
+        }
+        Warn(name, "parts with more than four joints per vertex, the rest ignored", extraJoints);
         Warn(name, "zero-area triangles", list.degenerate);
         Warn(name, "corners without a normal got the face normal", list.badNormals);
         Warn(name, "parts without UVs", noUv);
         const size_t before = out_.meshes.size();
         assembler_.Add(name, list, materials);
         if (movable && out_.meshes.size() > before) out_.meshes.back().node = nodeOf_[nodeIndex];
+        if (jointCount && out_.meshes.size() > before) out_.meshes.back().skin = kept;
     }
 
     void ReadAnimations()
@@ -477,7 +513,7 @@ private:
     }
 
     void AddPrimitive(const Json& primitive, const std::string& name, const Affine& world, const std::vector<Affine>& skin, bool swapWinding,
-                      TriangleList& list, std::vector<uint32_t>& materials, size_t& noUv)
+                      TriangleList& list, std::vector<uint32_t>& materials, size_t& noUv, size_t jointCount = 0)
     {
         const size_t mode = primitive["mode"].AsIndex(4);
         if (mode < 4) return Warn(name, "points and lines skipped");
@@ -517,6 +553,7 @@ private:
                 list.points.push_back(world.Point(p));
                 c.normal = toWorldNormal(n);
             }
+            if (jointCount) list.influences.push_back(InfluenceOf(joints, weights, i, jointCount));
             if (uvs && i < uvs.count) {
                 c.u = uvs.Get(i, 0);
                 c.v = uvs.Get(i, 1);
@@ -553,6 +590,24 @@ private:
         Warn(name, "triangles with an invalid index dropped", badIndex);
     }
 
+    // The weights of one vertex, made to add up to 1. A vertex without usable weights follows the first joint.
+    static Influence InfluenceOf(const Accessor& joints, const Accessor& weights, size_t vertex, size_t jointCount)
+    {
+        Influence out{{0, 0, 0, 0}, {0, 0, 0, 0}};
+        double total = 0;
+        if (joints && weights && vertex < joints.count && vertex < weights.count)
+            for (size_t k = 0; k < 4; ++k) {
+                const double w = weights.Get(vertex, k), joint = joints.Get(vertex, k);
+                if (!(w > 0) || !std::isfinite(w) || !(joint >= 0 && joint < double(jointCount))) continue;
+                out.joints[k] = uint16_t(joint);
+                out.weights[k] = float(w);
+                total += w;
+            }
+        if (!(total > 0) || !std::isfinite(total)) return {{0, 0, 0, 0}, {1, 0, 0, 0}};
+        for (size_t k = 0; k < 4; ++k) out.weights[k] = float(out.weights[k] / total);
+        return out;
+    }
+
     static Affine Blend(const std::vector<Affine>& skin, const Accessor& joints, const Accessor& weights, size_t vertex)
     {
         Affine blend = Scale({0, 0, 0});
@@ -583,6 +638,7 @@ private:
     std::vector<uint32_t> nodeOf_; // glTF node -> Model::nodes, kNoNode without keepNodes
     std::vector<size_t> order_;
     std::vector<uint32_t> remap_;
+    std::vector<uint32_t> skinOf_; // glTF skin -> Model::skins
 };
 }
 

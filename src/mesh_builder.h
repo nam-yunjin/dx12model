@@ -72,6 +72,15 @@ Affine InverseLinear(const Affine& a);
 // node holds: a rotation of an axis-aligned scale.
 void Decompose(const Affine& m, float* translation, float* rotation, float* scale);
 
+inline bool KeepNodes(const ModelOptions& o) { return o.keepNodes || o.keepSkin; }
+
+// The row-vector layout the public API uses for matrices.
+inline void ToFloat16(const Affine& a, float* out)
+{
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col) out[row * 4 + col] = col == 3 ? (row == 3 ? 1.0f : 0.0f) : float(a.m[col][row]);
+}
+
 struct Corner {
     uint32_t point;
     V3 normal;
@@ -82,6 +91,7 @@ struct TriangleList {
     std::vector<V3> points;
     std::vector<Corner> corners;
     std::vector<uint32_t> slots;
+    std::vector<Influence> influences; // one per point, or empty for a mesh that does not bend
     size_t badNormals = 0, degenerate = 0;
     bool mirroredLater = false; // the mesh is drawn through a mirror, so a triangle faces the other way than its order says
 

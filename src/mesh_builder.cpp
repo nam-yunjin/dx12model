@@ -165,6 +165,7 @@ void MeshAssembler::Add(const std::string& name, const TriangleList& list, const
                 mesh.vertices.push_back({{float(p.x), float(p.y), float(p.z)}, {key.n[0], key.n[1], key.n[2]},
                                          {0, 0, 0, 0}, {key.uv[0], key.uv[1]}});
                 tangents.push_back({});
+                if (key.point < list.influences.size()) mesh.influences.push_back(list.influences[key.point]);
             }
             if (uvArea != 0) {
                 tangents[index] = tangents[index] + tangent;

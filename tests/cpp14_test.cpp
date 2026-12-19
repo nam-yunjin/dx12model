@@ -72,6 +72,42 @@ int wmain(int argc, wchar_t** argv)
     dxm::Pose(parts, dxm::kRestPose, 0, false, pose.data());
     dxm::Pose(parts, uint32_t(parts.animations.size()), 1, true, again.data());
     if (pose != again) return puts("an animation that does not exist is not the rest pose"), 1;
+    // meshes that bend: every vertex has its joints, the weights add up to 1, and bending by the rest pose
+    // of a skin whose joints rest where they were bound leaves finite vertices behind
+    options.keepSkin = true;
+    dxm::Model bendy;
+    if (!dxm::Load(argv[1], bendy, options) || bendy.meshes.size() != wide.meshes.size()) return puts("keepSkin gives different meshes"), 1;
+    pose.assign(bendy.nodes.size() * 16, 0.0f);
+    dxm::Pose(bendy, dxm::kRestPose, 0, false, pose.data());
+    for (const dxm::Skin& skin : bendy.skins) {
+        if (skin.joints.empty() || skin.inverseBind.size() != skin.joints.size() * 16) return puts("a skin is not well formed"), 1;
+        for (uint32_t joint : skin.joints)
+            if (joint >= bendy.nodes.size()) return puts("a skin names a node that does not exist"), 1;
+    }
+    for (const dxm::Mesh& mesh : bendy.meshes) {
+        if (mesh.skin == dxm::kNoSkin) {
+            if (!mesh.influences.empty()) return puts("a mesh without a skin has joints"), 1;
+            continue;
+        }
+        if (mesh.skin >= bendy.skins.size() || mesh.influences.size() != mesh.vertices.size() || mesh.node != dxm::kNoNode)
+            return puts("a skinned mesh is not well formed"), 1;
+        const size_t joints = bendy.skins[mesh.skin].joints.size();
+        for (const dxm::Influence& in : mesh.influences) {
+            float sum = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (in.joints[k] >= joints || !(in.weights[k] >= 0)) return puts("a vertex follows a joint that does not exist"), 1;
+                sum += in.weights[k];
+            }
+            if (fabsf(sum - 1) > 1e-4f) return puts("the weights of a vertex do not add up to 1"), 1;
+        }
+        vector<float> matrices(joints * 16);
+        vector<dxm::Vertex> bent(mesh.vertices.size());
+        dxm::SkinMatrices(bendy, mesh.skin, pose.data(), matrices.data());
+        dxm::SkinVertices(mesh, matrices.data(), bent.data());
+        for (const dxm::Vertex& v : bent)
+            for (float f : v.position)
+                if (!isfinite(f)) return puts("a bent vertex is not a number"), 1;
+    }
     puts("ok");
     return 0;
 }

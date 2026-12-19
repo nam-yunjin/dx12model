@@ -32,6 +32,14 @@ struct SubMesh {
     uint32_t material = 0; // index into Model::materials, always valid
 };
 
+// The joints one vertex of a mesh that bends follows, and how much each. The weights add up to 1;
+// an unused slot has weight 0.
+struct Influence {
+    uint16_t joints[4]; // indices into Skin::joints
+    float weights[4];
+};
+static_assert(sizeof(Influence) == 24, "Influence must match dxm::dx12::SkinInputLayout()");
+
 struct Mesh {
     std::string name;
     std::vector<Vertex> vertices;
@@ -39,6 +47,10 @@ struct Mesh {
     std::vector<SubMesh> subMeshes;
     float boundsMin[3] = {}, boundsMax[3] = {};
     uint32_t node = 0xFFFFFFFFu; // with ModelOptions::keepNodes: the node the vertices are relative to
+    // With ModelOptions::keepSkin, for a mesh that bends: its skin, and one entry per vertex. The
+    // vertices are then in the pose the mesh was bound in and `node` is not used.
+    uint32_t skin = 0xFFFFFFFFu;
+    std::vector<Influence> influences;
 };
 
 constexpr uint32_t kNoTexture = 0xFFFFFFFFu;
@@ -105,12 +117,21 @@ struct Animation {
     std::vector<Track> tracks;
 };
 
+constexpr uint32_t kNoSkin = 0xFFFFFFFFu;
+
+// The skeleton a mesh bends with. Its joints are ordinary nodes, so an animation moves them like any other.
+struct Skin {
+    std::vector<uint32_t> joints;   // indices into Model::nodes
+    std::vector<float> inverseBind; // 16 floats per joint, laid out like XMFLOAT4X4: from the mesh as bound to the joint
+};
+
 struct Model {
     std::vector<Mesh> meshes;
     std::vector<Material> materials;
     std::vector<Texture> textures;
     std::vector<Node> nodes;           // empty without ModelOptions::keepNodes
     std::vector<Animation> animations; // empty without ModelOptions::keepNodes
+    std::vector<Skin> skins;           // empty without ModelOptions::keepSkin
     std::vector<Warning> warnings;
 };
 
@@ -120,8 +141,11 @@ struct ModelOptions {
     bool loadTextures = true;   // false: fill Model::textures but leave the images empty
     bool detectAlpha = true;    // FBX: cut holes where a colour texture is transparent, see Material::detectAlpha
     // false: every mesh is placed in the model once and for all. true: the parts stay movable. Vertices
-    // are then relative to Mesh::node, and Pose says where each node is. A skinned GLB mesh stays fixed.
+    // are then relative to Mesh::node, and Pose says where each node is.
     bool keepNodes = false;
+    // true: a mesh with a skeleton keeps it, see Mesh::skin, and bends when its joints move. Turns
+    // keepNodes on as well. false: such a mesh is fixed in its rest pose.
+    bool keepSkin = false;
     std::vector<std::wstring> textureDirs; // extra folders to look for texture files in
 };
 
@@ -147,6 +171,14 @@ constexpr uint32_t kRestPose = 0xFFFFFFFFu;
 // model: draw a mesh with out[mesh.node] * the model's own world matrix. With `loop`, time past the
 // end starts over; without it the last key is held. Does not allocate.
 void Pose(const Model& model, uint32_t animation, float seconds, bool loop, float* out);
+
+// What a vertex shader needs to bend a mesh: one matrix per joint of Model::skins[skin], 16 floats
+// each, for a pose that Pose wrote. A vertex goes to the sum over its four joints of
+// weight * (position * out[joint]), relative to the model.
+void SkinMatrices(const Model& model, uint32_t skin, const float* pose, float* out);
+
+// The same bending without a shader: writes Mesh::vertices.size() vertices as SkinMatrices places them.
+void SkinVertices(const Mesh& mesh, const float* skinMatrices, Vertex* out);
 
 // One attribute of every vertex as an array of its own, for engines that keep a vertex buffer per
 // attribute. `out` must have room for Mesh::vertices.size() times 3, 3, 4 and 2 floats.
