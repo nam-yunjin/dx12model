@@ -281,7 +281,8 @@ def check_model(exe, path, *opts):
     root = read_fbx(path)
     objects = {o[1][0]: o for o in child(root, "Objects")[2]}
     links = [c[1] for c in child(root, "Connections")[2] if c[1][0] == b"OO"]
-    parent = {c[1]: c[2] for c in links if c[1] in objects and objects[c[1]][0] == "Model"}
+    # a bone is also linked to the skin cluster that follows it, which is not its parent
+    parent = {c[1]: c[2] for c in links if c[1] in objects and objects[c[1]][0] == "Model" and c[2] in objects and objects[c[2]][0] == "Model"}
     unit_scale = p70(child(root, "GlobalSettings"), "UnitScaleFactor", 1.0) * 0.01
     meshes = iter(convert(exe, path, "--keep-degenerate", *opts))
     total = polygons = agree = 0

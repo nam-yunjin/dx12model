@@ -376,6 +376,7 @@ def blender(exe, reference):
     for name in data["files"]:
         path = os.path.join(os.path.dirname(os.path.abspath(reference)), name)
         worst = 0.0
+        tolerance = data.get("tolerances", {}).get(name, data["tolerance"])
         for frame in data["frames"]:
             meshes = dict()
             for mesh, tris in convert(exe, path, "--pose", repr(float(frame["seconds"]))):
@@ -387,9 +388,9 @@ def blender(exe, reference):
                 for g in meshes[mesh]:
                     d = min(math.dist(g, w) for w in want)
                     worst = max(worst, d)
-                    assert d < data["tolerance"], f"{name}, {mesh} at frame {frame['frame']}: {g} is {d:.6f} m from the nearest Blender vertex"
+                    assert d < tolerance, f"{name}, {mesh} at frame {frame['frame']}: {g} is {d:.6f} m from the nearest Blender vertex"
                 for w in want:
-                    assert min(math.dist(g, w) for g in meshes[mesh]) < data["tolerance"], f"{name}, {mesh} at frame {frame['frame']}: nothing at {w}"
+                    assert min(math.dist(g, w) for g in meshes[mesh]) < tolerance, f"{name}, {mesh} at frame {frame['frame']}: nothing at {w}"
         print(f"{name}: ok, {len(data['frames'])} frames, {len(data['frames'][0]['objects'])} objects, "
               f"largest distance from Blender {worst * 1000:.4f} mm")
 

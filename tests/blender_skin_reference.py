@@ -141,6 +141,9 @@ mesh.materials.append(CLOTH)
 lantern = link(bpy.data.objects.new("lantern", mesh), location=(0, 0.1, 0.2), parent=arm_rig)
 lantern.parent_type, lantern.parent_bone = "BONE", "hand"
 
+# The files hold the scene as it stands when it is written. At the first frame no bone is bent yet, so a
+# reader that ignores the skeletons and one that poses them at rest must put every vertex in the same place.
+scene.frame_set(FIRST)
 os.makedirs(OUT, exist_ok=True)
 bpy.ops.export_scene.fbx(filepath=os.path.join(OUT, "flag.fbx"), object_types={"MESH", "EMPTY", "ARMATURE"}, bake_anim=True,
                          bake_anim_use_nla_strips=False, bake_anim_use_all_actions=False, bake_anim_step=1.0,
@@ -164,5 +167,9 @@ for frame in CHECKED:
     frames.append({"frame": frame, "seconds": (frame - FIRST) / FPS, "objects": objects})
 
 with open(os.path.join(OUT, "flag.json"), "w", encoding="utf-8", newline="\n") as f:
-    json.dump({"files": ["flag.glb"], "blender": bpy.app.version_string, "tolerance": 0.00002, "frames": frames}, f, separators=(",", ":"))
+    # The first bone of the cloth rests turned a quarter round, which is where the three angles FBX stores are at
+    # their least exact: Blender writes that bone's turn about 0.000004 radians off, 0.03 mm at the tip of the flag.
+    # The GLB of the same scene holds the turn itself and stays inside the usual tolerance.
+    json.dump({"files": ["flag.fbx", "flag.glb"], "blender": bpy.app.version_string, "tolerance": 0.00002,
+               "tolerances": {"flag.fbx": 0.00005}, "frames": frames}, f, separators=(",", ":"))
 print("wrote", OUT)

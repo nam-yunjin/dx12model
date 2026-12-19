@@ -2643,7 +2643,9 @@ struct MeshBuilder {
     MeshAssembler& assembler;
 
     // `flip`: the mesh will be drawn through a transform that mirrors, which `world` does not include.
-    void Build(const FbxNode& geometry, const std::string& name, const Affine& world, const std::vector<uint32_t>& materials, bool flip = false)
+    // `influences`: for a mesh that bends, the joints of every control point.
+    void Build(const FbxNode& geometry, const std::string& name, const Affine& world, const std::vector<uint32_t>& materials, bool flip = false,
+               const std::vector<Influence>* influences = nullptr)
     {
         const Property* vp = ChildProp(doc, geometry, "Vertices");
         const Property* ip = ChildProp(doc, geometry, "PolygonVertexIndex");
@@ -2666,6 +2668,7 @@ struct MeshBuilder {
         std::vector<V3>& points = list.points;
         points.resize(pointCount);
         for (size_t i = 0; i < pointCount; ++i) points[i] = world.Point({src[i * 3], src[i * 3 + 1], src[i * 3 + 2]});
+        if (influences && influences->size() == pointCount) list.influences = *influences;
 
         const Layer normals = ReadLayer(doc, geometry, "LayerElementNormal", "Normals", "NormalsIndex");
         const Layer uvs = ReadLayer(doc, geometry, "LayerElementUV", "UV", "UVIndex");
@@ -2789,6 +2792,9 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
     };
     std::unordered_map<int64_t, std::vector<int64_t>> layersOfStack, curveNodesOfLayer;
     std::unordered_map<int64_t, CurveNode> curveNodes;
+    // skin: geometry -> skin deformer -> clusters, each with the bone it follows
+    std::unordered_map<int64_t, int64_t> skinOfGeometry, boneOfCluster;
+    std::unordered_map<int64_t, std::vector<int64_t>> clustersOfSkin;
     for (const FbxNode* c = doc.FirstChild(*connections); c; c = doc.NextSibling(*c)) {
         if (c->propCount < 3) continue;
         const std::string_view kind = doc.Prop(*c, 0)->AsString();
@@ -2809,6 +2815,11 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             videoOfTexture[parentId] = child->second;
         } else if (!KeepNodes(options)) {
             continue;
+        } else if (options.keepSkin && kind == "OO" && parent->second->name == "Deformer") {
+            if (child->second->name == "Deformer") clustersOfSkin[parentId].push_back(childId);
+            else if (child->second->name == "Model") boneOfCluster[parentId] = childId;
+        } else if (options.keepSkin && kind == "OO" && child->second->name == "Deformer" && parent->second->name == "Geometry") {
+            skinOfGeometry[parentId] = childId;
         } else if (kind == "OO" && child->second->name == "AnimationLayer" && parent->second->name == "AnimationStack") {
             layersOfStack[parentId].push_back(childId);
         } else if (kind == "OO" && child->second->name == "AnimationCurveNode" && parent->second->name == "AnimationLayer") {
@@ -2894,6 +2905,79 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
         }
     }
 
+    // The skin of a geometry as a Model::skins entry and the joints of every control point; kNoSkin if it has none
+    // that can be used. `self` is the node of the mesh, which points that follow no bone stay with.
+    const auto skinOf = [&](const FbxNode& geometry, const FbxNode& model, uint32_t self, const std::string& name, std::vector<Influence>& influences) {
+        const Property* geometryId = doc.Prop(geometry, 0);
+        const Property* vertices = ChildProp(doc, geometry, "Vertices");
+        const auto found = geometryId ? skinOfGeometry.find(geometryId->AsInt()) : skinOfGeometry.end();
+        if (found == skinOfGeometry.end() || !vertices) return kNoSkin;
+        const size_t pointCount = vertices->AsDoubles().size / 3;
+        influences.assign(pointCount, Influence{{0, 0, 0, 0}, {0, 0, 0, 0}});
+        Skin skin;
+        size_t unusable = 0, crowded = 0;
+        for (int64_t clusterId : clustersOfSkin[found->second]) {
+            const FbxNode& cluster = *byId[clusterId];
+            const Property* indexes = ChildProp(doc, cluster, "Indexes");
+            const Property* weights = ChildProp(doc, cluster, "Weights");
+            const Property* transform = ChildProp(doc, cluster, "Transform");
+            const auto bone = boneOfCluster.find(clusterId);
+            const auto node = bone == boneOfCluster.end() ? nodeIndex.end() : nodeIndex.find(bone->second);
+            if (!indexes || !weights) continue; // a bone that no point follows
+            if (node == nodeIndex.end() || !transform || transform->AsDoubles().size != 16 || skin.joints.size() >= 65535) {
+                ++unusable;
+                continue;
+            }
+            // "Transform" takes a point of the mesh as it was bound to the bone
+            Affine bind;
+            const Span<double> d = transform->AsDoubles();
+            for (size_t r = 0; r < 3; ++r)
+                for (size_t c = 0; c < 4; ++c) bind.m[r][c] = d[c * 4 + r];
+            const uint16_t joint = uint16_t(skin.joints.size());
+            skin.joints.push_back(node->second);
+            skin.inverseBind.resize(skin.joints.size() * 16);
+            ToFloat16(axes * bind * axesInverse, &skin.inverseBind[size_t(joint) * 16]);
+            const Span<int32_t> at = indexes->AsInt32s();
+            const Span<double> w = weights->AsDoubles();
+            for (size_t i = 0; i < at.size && i < w.size; ++i) {
+                if (at[i] < 0 || size_t(at[i]) >= pointCount || !(w[i] > 0) || !std::isfinite(w[i])) continue;
+                Influence& in = influences[size_t(at[i])];
+                size_t weakest = 0; // four joints at most: a fifth pushes out the weakest
+                for (size_t k = 1; k < 4; ++k)
+                    if (in.weights[k] < in.weights[weakest]) weakest = k;
+                if (in.weights[weakest] > 0) ++crowded;
+                if (float(w[i]) > in.weights[weakest]) {
+                    in.joints[weakest] = joint;
+                    in.weights[weakest] = float(w[i]);
+                }
+            }
+        }
+        if (unusable) out.warnings.push_back({name, "skin clusters without a usable bone ignored", unusable});
+        if (crowded) out.warnings.push_back({name, "weights beyond four joints per vertex dropped", crowded});
+        for (float f : skin.inverseBind)
+            if (!std::isfinite(f)) return kNoSkin;
+        if (skin.joints.empty()) return kNoSkin;
+        bool loose = false;
+        for (Influence& in : influences) {
+            const float total = in.weights[0] + in.weights[1] + in.weights[2] + in.weights[3];
+            if (total > 0) {
+                for (float& weight : in.weights) weight /= total;
+            } else {
+                loose = true;
+            }
+        }
+        if (loose && skin.joints.size() < 65535) { // points no bone holds move with the mesh itself, as one more joint
+            const uint16_t joint = uint16_t(skin.joints.size());
+            skin.joints.push_back(self);
+            skin.inverseBind.resize(skin.joints.size() * 16);
+            ToFloat16(axes * GeometricTransform(doc, model) * axesInverse, &skin.inverseBind[size_t(joint) * 16]);
+            for (Influence& in : influences)
+                if (!(in.weights[0] + in.weights[1] + in.weights[2] + in.weights[3] > 0)) in = {{joint, 0, 0, 0}, {1, 0, 0, 0}};
+        }
+        out.skins.push_back(std::move(skin));
+        return uint32_t(out.skins.size() - 1);
+    };
+
     MeshAssembler assembler(out);
     MeshBuilder builder{doc, options, out, assembler};
     for (const FbxNode* o = doc.FirstChild(*objects); o; o = doc.NextSibling(*o)) {
@@ -2908,10 +2992,18 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             bool mirrored = false; // at rest; an animation that turns a part inside out is not followed
             for (uint32_t n = kept->second; n != kNoNode; n = out.nodes[n].parent)
                 mirrored ^= out.nodes[n].scale[0] * out.nodes[n].scale[1] * out.nodes[n].scale[2] < 0;
-            const size_t first = out.meshes.size();
-            for (const FbxNode* g : it->second.geometry)
-                builder.Build(*g, name, axes * GeometricTransform(doc, *o), it->second.materials, mirrored);
-            for (size_t i = first; i < out.meshes.size(); ++i) out.meshes[i].node = kept->second;
+            std::vector<Influence> influences;
+            for (const FbxNode* g : it->second.geometry) {
+                const size_t first = out.meshes.size();
+                const uint32_t skin = options.keepSkin ? skinOf(*g, *o, kept->second, name, influences) : kNoSkin;
+                if (skin != kNoSkin) { // placed by its joints alone, like a skinned GLB mesh
+                    builder.Build(*g, name, axes, it->second.materials, false, &influences);
+                    for (size_t i = first; i < out.meshes.size(); ++i) out.meshes[i].skin = skin;
+                } else {
+                    builder.Build(*g, name, axes * GeometricTransform(doc, *o), it->second.materials, mirrored);
+                    for (size_t i = first; i < out.meshes.size(); ++i) out.meshes[i].node = kept->second;
+                }
+            }
             continue;
         }
         Affine world = LocalTransform(doc, *o) * GeometricTransform(doc, *o);
