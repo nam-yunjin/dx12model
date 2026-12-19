@@ -66,6 +66,12 @@ struct NormalMatrix {
     V3 operator()(V3 n) const { return x * n.x + y * n.y + z * n.z; }
 };
 
+// Inverse of a transform without translation.
+Affine InverseLinear(const Affine& a);
+// Splits a transform into scale, then rotation (quaternion x, y, z, w), then translation. Exact for what a
+// node holds: a rotation of an axis-aligned scale.
+void Decompose(const Affine& m, float* translation, float* rotation, float* scale);
+
 struct Corner {
     uint32_t point;
     V3 normal;

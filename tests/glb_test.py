@@ -298,7 +298,7 @@ def local(n):
     return [[axes[0][r], axes[1][r], axes[2][r], t[r]] for r in range(3)] + [[0, 0, 0, 1]]
 
 
-def check_model(exe, path):
+def check_model(exe, path, *opts):
     buf = open(path, "rb").read()
     n = struct.unpack_from("<I", buf, 12)[0]
     j = json.loads(buf[20:20 + n])
@@ -333,7 +333,7 @@ def check_model(exe, path):
         r = unit([sum(cof[k][i] * v[k] for k in range(3)) for i in range(3)])
         return r and [x * (1 if det3(m) > 0 else -1) for x in (r[0], r[1], -r[2])]
 
-    out, total, skinned = iter(convert(exe, path, "--keep-degenerate")), 0, 0
+    out, total, skinned = iter(convert(exe, path, "--keep-degenerate", *opts)), 0, 0
     for i in order:
         node = nodes[i]
         if "mesh" not in node:
@@ -387,3 +387,4 @@ if __name__ == "__main__":
         damaged(exe, tmp)
     for p in sys.argv[2:]:
         check_model(exe, p)
+        check_model(exe, p, "--pose", "rest")  # as movable parts put back where they rest

@@ -120,7 +120,7 @@ struct ModelOptions {
     bool loadTextures = true;   // false: fill Model::textures but leave the images empty
     bool detectAlpha = true;    // FBX: cut holes where a colour texture is transparent, see Material::detectAlpha
     // false: every mesh is placed in the model once and for all. true: the parts stay movable. Vertices
-    // are then relative to Mesh::node, and Pose says where each node is. FBX only for now.
+    // are then relative to Mesh::node, and Pose says where each node is. A skinned GLB mesh stays fixed.
     bool keepNodes = false;
     std::vector<std::wstring> textureDirs; // extra folders to look for texture files in
 };

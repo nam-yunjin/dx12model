@@ -56,7 +56,7 @@ would rather link a library.
 | 5 | GLB (binary glTF 2.0) through the same `dxm::Load` | Done |
 | 6 | Transparency: cut-out (leaves, fences) and blended (glass) materials | Done |
 | 7 | Used in a game: C++14 headers, single-file build, per-attribute buffers | Done |
-| 8 | Moving parts: nodes and their animation from FBX (wheels, windmills, doors) | Done |
+| 8 | Moving parts: nodes and their animation from FBX and GLB (wheels, windmills, doors) | Done |
 | 9 | `.dxmesh` cooked format and hot reload | |
 | 10 | Meshlets and GPU culling | |
 | 11 | Skin, animation of meshes that bend | |
@@ -98,7 +98,7 @@ origin. Animate that in Blender or Maya, export it, and the motion is played fro
 ```cpp
 dxm::ModelOptions options;
 options.keepNodes = true;                       // keep the parts movable instead of fixing every mesh in place
-dxm::Load(L"windmill.fbx", model, options);
+dxm::Load(L"windmill.fbx", model, options);      // or windmill.glb
 
 std::vector<float> pose(model.nodes.size() * 16); // one XMFLOAT4X4 per node; make it once
 dxm::Pose(model, 0, seconds, true, pose.data());  // animation 0, looping; dxm::kRestPose for the rest pose
@@ -114,10 +114,13 @@ With `keepNodes` a mesh's vertices are relative to `Mesh::node`, so a mesh has t
 even when nothing is animated. `Model::nodes` holds the hierarchy and the rest pose, `Model::animations` one track
 per moving node; `dxm::Pose` blends the keys and walks the hierarchy without allocating.
 
-- FBX only for now. A GLB loads as before, with every mesh fixed in place.
-- Keys are joined by straight lines. Blender and Maya write a key per frame when they export, so nothing is lost;
-  a hand-made file with few keys and curved tangents would move a little differently.
-- Only the first animation layer of each animation is read.
+- FBX and GLB both. A skinned GLB mesh is not a movable part and stays in its rest pose.
+- Blender writes one GLB animation per object unless told otherwise: in the glTF export set *Animation > Mode* to
+  *Scene* and turn *Split Animation by Object* off, and the whole scene is `animations[0]`. FBX needs no setting.
+- A track joins its keys with straight lines, so keys are added on load where the file wants more: a turn of over
+  5 degrees, a step, a glTF cubic spline (16 per segment). FBX curve tangents are not read; Blender and Maya write a
+  key per frame when they export, so nothing is lost there.
+- FBX: only the first animation layer of each animation is read.
 - Normals have to go through the inverse transpose of `world` (or be normalised after `world`, if the scale is
   even): Blender puts a scale of 100 on the top nodes of a file, and the vertices are that much smaller.
 
@@ -143,9 +146,9 @@ build\dxmdump.exe model.fbx            # raw node tree
 - Textures: `python -I tests\texture_test.py build\dxmview.exe` renders known images in every format
   and compares pixels; it also covers file lookup, damaged files and transparency.
 - Moving parts: `python -I tests\animation_test.py build\dxmdump.exe tests\data\windmill.json` places the parts
-  of synthetic files at chosen times and compares with positions worked out in Python, loads 150 damaged
-  animations, and compares a scene exported from Blender with where Blender itself puts every vertex at ten
-  frames (`tests\blender_reference.py` makes that scene). Each model given is also loaded as movable parts
+  of synthetic FBX and GLB files at chosen times and compares with positions worked out in Python, loads 150 damaged
+  animations of each format, and compares a scene exported from Blender as FBX and as GLB with where Blender
+  itself puts every vertex at ten frames (`tests\blender_reference.py` makes that scene). Each model given is also loaded as movable parts
   and has to come out the same.
 - C++14: `tests\cpp14_test.cpp` is built as C++14 against the single-file build and loads each model given.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.

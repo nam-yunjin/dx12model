@@ -10,7 +10,7 @@
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc < 2) return std::puts("usage: moving_parts <file.fbx>"), 2;
+    if (argc < 2) return std::puts("usage: moving_parts <file.fbx|file.glb>"), 2;
 
     dxm::ModelOptions options;
     options.loadTextures = false;

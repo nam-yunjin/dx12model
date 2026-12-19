@@ -6,7 +6,7 @@
    given time is worked out here, in the file's own space with the file's own angles, and compared
    with what dxmdump writes after dxm::Pose has placed the parts.
 2. reference.json files, written by tests/blender_reference.py: where Blender itself puts every
-   vertex of a scene at each frame, next to the FBX it exported from that scene.
+   vertex of a scene at each frame, next to the FBX and the GLB it exported from that scene.
 """
 import json
 import math
@@ -16,6 +16,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mesh_test import P, area_vector, close, convert, dot, geo, rot, write_fbx  # noqa: E402
+import glb_test  # noqa: E402
 
 TICKS = 46186158000  # FBX time units in a second
 SQUARE = [[-1.0, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]]
@@ -177,6 +178,123 @@ def synthetic(exe, tmp):
     print("no animation: ok")
 
 
+def slerp(a, b, f):
+    d = sum(x * y for x, y in zip(a, b))
+    if d < 0:
+        b, d = [-x for x in b], -d
+    angle = math.acos(min(d, 1.0))
+    if angle < 1e-9:
+        return list(a)
+    return [(math.sin((1 - f) * angle) * x + math.sin(f * angle) * y) / math.sin(angle) for x, y in zip(a, b)]
+
+
+def sample(channel, time):
+    """glTF's rules for one channel, written out from the specification."""
+    times, values, mode, path = channel["times"], channel["values"], channel.get("mode", "LINEAR"), channel["path"]
+    key = (lambda i: values[i * 3 + 1]) if mode == "CUBICSPLINE" else (lambda i: values[i])
+    if time <= times[0]:
+        return list(key(0))
+    if time >= times[-1]:
+        return list(key(len(times) - 1))
+    i = max(k for k in range(len(times)) if times[k] <= time)
+    span = times[i + 1] - times[i]
+    f = (time - times[i]) / span
+    if mode == "STEP":
+        return list(key(i))
+    if mode == "CUBICSPLINE":
+        out = [(2 * f ** 3 - 3 * f ** 2 + 1) * p0 + (f ** 3 - 2 * f ** 2 + f) * span * m0 + (-2 * f ** 3 + 3 * f ** 2) * p1 + (f ** 3 - f ** 2) * span * m1
+               for p0, m0, p1, m1 in zip(key(i), values[i * 3 + 2], key(i + 1), values[(i + 1) * 3])]
+        if path == "rotation":
+            n = math.sqrt(sum(x * x for x in out))
+            out = [x / n for x in out]
+        return out
+    if path == "rotation":
+        return slerp(key(i), key(i + 1), f)
+    return [a + (b - a) * f for a, b in zip(key(i), key(i + 1))]
+
+
+def quat(axis, degrees):
+    h = math.radians(degrees) / 2
+    return [math.sin(h) * c for c in axis] + [math.cos(h)]
+
+
+def glb_check(exe, path, name, nodes, channels, times, eps=2e-5):
+    """nodes: glTF nodes, the ones with "mesh": 0 carry a quad. channels: dicts with node, path, times, values, mode."""
+    g = glb_test.quad()
+    g.j["nodes"] = nodes
+    children = {c for n in nodes for c in n.get("children", [])}
+    g.j["scenes"] = [{"nodes": [i for i in range(len(nodes)) if i not in children]}]
+    samplers, links = [], []
+    for c in channels:
+        samplers.append({"input": g.add(c["times"], "SCALAR"), "output": g.add(c["values"], "VEC4" if c["path"] == "rotation" else "VEC3"),
+                         "interpolation": c.get("mode", "LINEAR")})
+        links.append({"sampler": len(samplers) - 1, "target": {"node": c["node"], "path": c["path"]}})
+    g.j["animations"] = [{"name": "move", "samplers": samplers, "channels": links}]
+    open(path, "wb").write(g.bytes())
+    begin = min(c["times"][0] for c in channels)
+    parent = {c: i for i, n in enumerate(nodes) for c in n.get("children", [])}
+    key = {"translation": "translation", "rotation": "rotation", "scale": "scale"}
+    for time in times:
+        posed = {m[0]: m[1] for m in convert(exe, path, "--pose", repr(float(time)))}
+        for i, n in enumerate(nodes):
+            if "mesh" not in n:
+                continue
+            world, at = glb_test.IDENTITY, i
+            while at is not None:
+                moved = dict(nodes[at])
+                for c in channels:
+                    if c["node"] == at:
+                        moved[key[c["path"]]] = sample(c, begin + time)
+                world = glb_test.mul(glb_test.local(moved), world)
+                at = parent.get(at)
+            want = [[sum(world[r][k] * (p + [1])[k] for k in range(4)) for r in range(3)] for p in glb_test.QUAD]
+            want = [[p[0], p[1], -p[2]] for p in want]
+            got = [corner[0] for _, tri in posed[n["name"]] for corner in tri]
+            size = max(1.0, max(abs(x) for p in want for x in p))
+            for p in got:
+                assert any(close(p, w, eps * size) for w in want), f"{name}, {n['name']} at {time}s: {p} is not one of {want}"
+            for w in want:
+                assert any(close(p, w, eps * size) for p in got), f"{name}, {n['name']} at {time}s: nothing at {w}"
+            for _, tri in posed[n["name"]]:
+                facing = area_vector([(None, tri)])
+                assert all(dot(facing, corner[1]) > 0 for corner in tri), f"{name}, {n['name']} at {time}s: a triangle faces away from its normal"
+    print(f"{name}: ok at {len(times)} times")
+
+
+def synthetic_glb(exe, tmp):
+    path = os.path.join(tmp, "anim.glb")
+    z = [0, 0, 1]
+    # a part turning on a part that drives off; three keys take the turn all the way round
+    nodes = [{"name": "car", "mesh": 0, "children": [1]}, {"name": "wheel", "mesh": 0, "translation": [2, 1, 0.5]}]
+    turn = {"node": 1, "path": "rotation", "times": [0, 1, 2, 3], "values": [quat(z, 0), quat(z, 120), quat(z, 240), quat(z, 360)]}
+    drive = {"node": 0, "path": "translation", "times": [0, 3], "values": [[0, 0, 0], [9, 0, 3]]}
+    glb_check(exe, path, "GLB: wheel on a moving car", nodes, [turn, drive], [0, 0.4, 1, 1.7, 2.5, 3])
+
+    # the value holds until the next key and then jumps
+    jump = {"node": 0, "path": "translation", "times": [0, 1, 2], "values": [[0, 0, 0], [1, 2, 3], [5, 5, 5]], "mode": "STEP"}
+    glb_check(exe, path, "GLB: step", [{"name": "car", "mesh": 0}], [jump], [0, 0.5, 0.99, 1.01, 1.5, 2])
+
+    # a curve through the keys; each key is in-tangent, value, out-tangent
+    curve = {"node": 0, "path": "translation", "times": [0, 1, 2.5], "mode": "CUBICSPLINE",
+             "values": [[0, 0, 0], [0, 0, 0], [3, 0, 0], [0, 4, 0], [1, 2, 0], [0, -2, 1], [1, 1, 1], [4, 0, 2], [0, 0, 0]]}
+    grow = {"node": 0, "path": "scale", "times": [0, 2.5], "values": [[1, 1, 1], [2, 0.5, 3]]}
+    glb_check(exe, path, "GLB: cubic spline, scale", [{"name": "car", "mesh": 0}], [curve, grow], [0, 0.3, 1, 1.4, 2.2, 2.5], eps=2e-3)
+
+    # a mirrored parent given as a matrix, a still node in between, and keys that do not start at zero
+    nodes = [{"name": "root", "mesh": 0, "children": [1], "matrix": [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3, 0, 1, 1]},
+             {"name": "arm", "children": [2], "translation": [1, 0, 0], "rotation": quat([0, 1, 0], 45)},
+             {"name": "hand", "mesh": 0, "translation": [0.5, 0, 0], "scale": [1, 2, 1]}]
+    wave = {"node": 2, "path": "rotation", "times": [1, 2], "values": [quat([1, 0, 0], 0), quat([1, 0, 0], 170)]}
+    glb_check(exe, path, "GLB: mirrored parent, late start", nodes, [wave], [0, 0.25, 0.5, 1])
+
+    # no animation: the parts rest where the fixed model has them
+    g = glb_test.quad(translation=[1, 2, 3], rotation=quat(z, 30))
+    open(path, "wb").write(g.bytes())
+    fixed, posed = convert(exe, path), convert(exe, path, "--pose", "rest")
+    assert all(close(a[0], b[0], 1e-6) for (_, x), (_, y) in zip(fixed[0][1], posed[0][1]) for a, b in zip(x, y)), "GLB rest pose differs from the fixed model"
+    print("GLB: no animation: ok")
+
+
 def damaged(exe, tmp):
     """Nonsense in every place the animation code reads from. Anything goes except a crash or a hang."""
     import random
@@ -214,26 +332,66 @@ def damaged(exe, tmp):
     print(f"damaged animations: ok, {runs} runs without a crash")
 
 
+def damaged_glb(exe, tmp):
+    """The same for GLB: animations that point nowhere, run backwards or are cut short."""
+    import copy
+    import random
+    import subprocess
+    path = os.path.join(tmp, "damaged.glb")
+    rng = random.Random(11)
+    z = [0, 0, 1]
+    runs = loaded = 0
+    for _ in range(150):
+        g = glb_test.quad()
+        g.j["nodes"] = [{"name": "a", "mesh": 0, "children": [1]}, {"name": "b", "mesh": 0, "translation": [1, 0, 0]}]
+        times = [g.add(sorted(rng.uniform(0, 3) for _ in range(rng.randrange(1, 6))), "SCALAR"), g.add([3, 1, 2], "SCALAR"),
+                 g.add([0, float("nan"), float("inf")], "SCALAR"), g.add([0, 1, 2], "SCALAR", 5123)]
+        values = [g.add([[rng.uniform(-9, 9)] * 3 for _ in range(6)]), g.add([quat(z, rng.uniform(0, 400)) for _ in range(6)], "VEC4"),
+                  g.add([[float("nan"), 1e30, -1e30]] * 4), g.add([[0, 0, 0, 0]] * 5, "VEC4"), g.add([[1, 2]] * 5, "VEC2")]
+        samplers = [{"input": rng.choice(times + [99, -1]), "output": rng.choice(values + [99]),
+                     "interpolation": rng.choice(["LINEAR", "STEP", "CUBICSPLINE", "nonsense"])} for _ in range(4)]
+        channels = [{"sampler": rng.choice([0, 1, 2, 3, 7]), "target": {"node": rng.choice([0, 1, 1, 5]),
+                                                                       "path": rng.choice(["translation", "rotation", "scale", "weights", "x"])}}
+                    for _ in range(rng.randrange(1, 7))]
+        g.j["animations"] = [{"samplers": samplers, "channels": channels}]
+        if rng.random() < 0.2:
+            g.j["nodes"][1]["children"] = [0]  # a loop in the hierarchy
+        if rng.random() < 0.2:
+            g.j["animations"] = copy.deepcopy(g.j["animations"]) * 3 + [{}, {"channels": 5}]
+        data = g.bytes()
+        if rng.random() < 0.2:
+            data = data[:len(data) - rng.randrange(1, 200)]  # the keys run past the end of the file
+            data = data[:8] + (len(data)).to_bytes(4, "little") + data[12:]
+        open(path, "wb").write(data)
+        for opts in (["--obj", "--pose", "0.7"], ["--mesh", "--nodes"]):
+            r = subprocess.run([exe, path, *opts], capture_output=True, timeout=60)
+            assert r.returncode in (0, 1), f"crashed with {r.returncode:#x} on damaged GLB case {runs}"
+            runs += 1
+            loaded += r.returncode == 0
+    print(f"damaged GLB animations: ok, {runs} runs without a crash, {loaded} of them loaded")
+
+
 def blender(exe, reference):
     data = json.load(open(reference, encoding="utf-8"))
-    path = os.path.join(os.path.dirname(os.path.abspath(reference)), data["fbx"])
-    worst = 0.0
-    for frame in data["frames"]:
-        meshes = dict()
-        for name, tris in convert(exe, path, "--pose", repr(float(frame["seconds"]))):
-            meshes.setdefault(name, []).extend(corner[0] for _, tri in tris for corner in tri)
-        assert set(meshes) == set(frame["objects"]), (sorted(meshes), sorted(frame["objects"]))
-        for name, points in frame["objects"].items():
-            # Blender is Z up and right-handed: its (x, y, z) is our (x, z, y)
-            want = [[p[0], p[2], p[1]] for p in points]
-            for g in meshes[name]:
-                d = min(math.dist(g, w) for w in want)
-                worst = max(worst, d)
-                assert d < data["tolerance"], f"{name} at frame {frame['frame']}: {g} is {d:.6f} m from the nearest Blender vertex"
-            for w in want:
-                assert min(math.dist(g, w) for g in meshes[name]) < data["tolerance"], f"{name} at frame {frame['frame']}: nothing at {w}"
-    print(f"{os.path.basename(reference)}: ok, {len(data['frames'])} frames, {len(data['frames'][0]['objects'])} objects, "
-          f"largest distance from Blender {worst * 1000:.4f} mm")
+    for name in data["files"]:
+        path = os.path.join(os.path.dirname(os.path.abspath(reference)), name)
+        worst = 0.0
+        for frame in data["frames"]:
+            meshes = dict()
+            for mesh, tris in convert(exe, path, "--pose", repr(float(frame["seconds"]))):
+                meshes.setdefault(mesh, []).extend(corner[0] for _, tri in tris for corner in tri)
+            assert set(meshes) == set(frame["objects"]), (sorted(meshes), sorted(frame["objects"]))
+            for mesh, points in frame["objects"].items():
+                # Blender is Z up and right-handed: its (x, y, z) is our (x, z, y)
+                want = [[p[0], p[2], p[1]] for p in points]
+                for g in meshes[mesh]:
+                    d = min(math.dist(g, w) for w in want)
+                    worst = max(worst, d)
+                    assert d < data["tolerance"], f"{name}, {mesh} at frame {frame['frame']}: {g} is {d:.6f} m from the nearest Blender vertex"
+                for w in want:
+                    assert min(math.dist(g, w) for g in meshes[mesh]) < data["tolerance"], f"{name}, {mesh} at frame {frame['frame']}: nothing at {w}"
+        print(f"{name}: ok, {len(data['frames'])} frames, {len(data['frames'][0]['objects'])} objects, "
+              f"largest distance from Blender {worst * 1000:.4f} mm")
 
 
 if __name__ == "__main__":
@@ -241,6 +399,8 @@ if __name__ == "__main__":
     exe = os.path.abspath(sys.argv[1])
     with tempfile.TemporaryDirectory() as tmp:
         synthetic(exe, tmp)
+        synthetic_glb(exe, tmp)
         damaged(exe, tmp)
+        damaged_glb(exe, tmp)
     for ref in sys.argv[2:]:
         blender(exe, ref)

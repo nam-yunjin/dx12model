@@ -1,4 +1,4 @@
-"""Makes tests/data/windmill.fbx and windmill.json: an animated scene and where Blender puts it.
+"""Makes tests/data/windmill.fbx, windmill.glb and windmill.json: an animated scene and where Blender puts it.
 
    blender --background --factory-startup --python tests/blender_reference.py
 
@@ -117,6 +117,10 @@ os.makedirs(OUT, exist_ok=True)
 bpy.ops.export_scene.fbx(filepath=os.path.join(OUT, "windmill.fbx"), object_types={"MESH", "EMPTY"}, bake_anim=True,
                          bake_anim_use_nla_strips=False, bake_anim_use_all_actions=False, bake_anim_step=1.0,
                          bake_anim_simplify_factor=0.0, add_leaf_bones=False)
+# the same scene once more as GLB, with a key on every frame like the FBX
+bpy.ops.export_scene.gltf(filepath=os.path.join(OUT, "windmill.glb"), export_format="GLB", export_animations=True,
+                          export_force_sampling=True, export_frame_range=True, export_apply=False,
+                          export_animation_mode="SCENE", export_anim_scene_split_object=False)  # one animation for the whole scene
 
 frames = []
 for frame in CHECKED:
@@ -131,5 +135,5 @@ for frame in CHECKED:
     frames.append({"frame": frame, "seconds": (frame - FIRST) / FPS, "objects": objects})
 
 with open(os.path.join(OUT, "windmill.json"), "w", encoding="utf-8", newline="\n") as f:
-    json.dump({"fbx": "windmill.fbx", "blender": bpy.app.version_string, "tolerance": 0.00002, "frames": frames}, f, separators=(",", ":"))
+    json.dump({"files": ["windmill.fbx", "windmill.glb"], "blender": bpy.app.version_string, "tolerance": 0.00002, "frames": frames}, f, separators=(",", ":"))
 print("wrote", OUT)

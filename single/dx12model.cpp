@@ -980,6 +980,12 @@ struct NormalMatrix {
     V3 operator()(V3 n) const { return x * n.x + y * n.y + z * n.z; }
 };
 
+// Inverse of a transform without translation.
+Affine InverseLinear(const Affine& a);
+// Splits a transform into scale, then rotation (quaternion x, y, z, w), then translation. Exact for what a
+// node holds: a rotation of an axis-aligned scale.
+void Decompose(const Affine& m, float* translation, float* rotation, float* scale);
+
 struct Corner {
     uint32_t point;
     V3 normal;
@@ -1055,6 +1061,57 @@ private:
     std::vector<uint32_t> slots_;
     std::vector<Key> keys_;
 };
+}
+
+// Inverse of a transform without translation.
+Affine InverseLinear(const Affine& a)
+{
+    const V3 c0 = a.Col(0), c1 = a.Col(1), c2 = a.Col(2);
+    const double s = 1 / a.Det();
+    const V3 r[3] = {Cross(c1, c2) * s, Cross(c2, c0) * s, Cross(c0, c1) * s};
+    Affine out;
+    for (int i = 0; i < 3; ++i) {
+        out.m[i][0] = r[i].x; out.m[i][1] = r[i].y; out.m[i][2] = r[i].z;
+    }
+    return out;
+}
+
+void Decompose(const Affine& m, float* translation, float* rotation, float* scale)
+{
+    V3 c[3] = {m.Col(0), m.Col(1), m.Col(2)};
+    double s[3];
+    for (int i = 0; i < 3; ++i) {
+        s[i] = std::sqrt(Dot(c[i], c[i]));
+        if (!(s[i] > 1e-30) || !std::isfinite(s[i])) { // a flattened axis: any direction will do
+            s[i] = 0;
+            c[i] = {};
+        } else {
+            c[i] = c[i] * (1 / s[i]);
+        }
+    }
+    if (m.Det() < 0) { // a mirror cannot be a rotation, so it goes into the scale
+        s[0] = -s[0];
+        c[0] = c[0] * -1.0;
+    }
+    for (int i = 0; i < 3; ++i)
+        if (s[i] == 0) c[i] = Cross(c[(i + 1) % 3], c[(i + 2) % 3]);
+    const double r[3][3] = {{c[0].x, c[1].x, c[2].x}, {c[0].y, c[1].y, c[2].y}, {c[0].z, c[1].z, c[2].z}};
+    double q[4];
+    const double trace = r[0][0] + r[1][1] + r[2][2];
+    if (trace > 0) {
+        const double k = std::sqrt(trace + 1) * 2;
+        q[3] = k / 4; q[0] = (r[2][1] - r[1][2]) / k; q[1] = (r[0][2] - r[2][0]) / k; q[2] = (r[1][0] - r[0][1]) / k;
+    } else {
+        const int i = r[0][0] > r[1][1] ? (r[0][0] > r[2][2] ? 0 : 2) : (r[1][1] > r[2][2] ? 1 : 2), j = (i + 1) % 3, k3 = (i + 2) % 3;
+        const double k = std::sqrt(std::max(0.0, 1 + r[i][i] - r[j][j] - r[k3][k3])) * 2;
+        q[i] = k / 4; q[3] = (r[k3][j] - r[j][k3]) / k; q[j] = (r[j][i] + r[i][j]) / k; q[k3] = (r[k3][i] + r[i][k3]) / k;
+    }
+    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; ++i) rotation[i] = length > 0 && std::isfinite(length) ? float(q[i] / length) : (i == 3 ? 1.0f : 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        translation[i] = float(m.m[i][3]);
+        scale[i] = float(s[i]);
+    }
 }
 
 void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate)
@@ -1666,6 +1723,70 @@ Affine NodeTransform(const Json& node)
     return m;
 }
 
+Affine FromTrs(V3 t, const double* q, V3 s)
+{
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double rot[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                              {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                              {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}};
+    const double scale[3] = {s.x, s.y, s.z}, move[3] = {t.x, t.y, t.z};
+    Affine m;
+    for (size_t r = 0; r < 3; ++r) {
+        for (size_t c = 0; c < 3; ++c) m.m[r][c] = rot[r][c] * scale[c];
+        m.m[r][3] = move[r];
+    }
+    return m;
+}
+
+// One channel of an animation: how the translation, rotation or scale of a node changes.
+struct Channel {
+    Accessor times, values;
+    enum { Linear, Step, Cubic } mode = Linear;
+    size_t width = 3; // 4 for a rotation
+
+    size_t Keys() const { return std::min(times.count, values.count / (mode == Cubic ? 3 : 1)); }
+    double Time(size_t key) const { return times.Get(key, 0); }
+    double Value(size_t key, size_t c) const { return values.Get(mode == Cubic ? key * 3 + 1 : key, c); }
+
+    // `out` has `width` numbers. A rotation comes out normalised.
+    void At(double time, double* out) const
+    {
+        const size_t n = Keys();
+        size_t next = 0; // first key later than `time`
+        for (size_t lo = 0, hi = n; lo < hi;) {
+            const size_t mid = (lo + hi) / 2;
+            if (Time(mid) <= time) next = lo = mid + 1;
+            else next = hi = mid;
+        }
+        const size_t a = next ? next - 1 : 0, b = std::min(next, n - 1);
+        const double span = Time(b) - Time(a);
+        const double f = next == 0 || a == b || !(span > 0) || mode == Step ? 0 : std::min(std::max((time - Time(a)) / span, 0.0), 1.0);
+        if (mode == Cubic && f > 0) {
+            const double f2 = f * f, f3 = f2 * f;
+            for (size_t c = 0; c < width; ++c)
+                out[c] = (2 * f3 - 3 * f2 + 1) * Value(a, c) + (f3 - 2 * f2 + f) * span * values.Get(a * 3 + 2, c) + (-2 * f3 + 3 * f2) * Value(b, c) +
+                         (f3 - f2) * span * values.Get(b * 3, c);
+        } else if (width == 4 && f > 0) { // along the shortest arc at an even speed
+            double qa[4], qb[4], cosine = 0;
+            for (size_t c = 0; c < 4; ++c) {
+                qa[c] = Value(a, c);
+                qb[c] = Value(b, c);
+                cosine += qa[c] * qb[c];
+            }
+            const double sign = cosine < 0 ? -1 : 1, angle = std::acos(std::min(std::abs(cosine), 1.0));
+            const double sine = std::sin(angle);
+            const double wa = sine > 1e-6 ? std::sin((1 - f) * angle) / sine : 1 - f, wb = sine > 1e-6 ? std::sin(f * angle) / sine : f;
+            for (size_t c = 0; c < 4; ++c) out[c] = qa[c] * wa + qb[c] * wb * sign;
+        } else {
+            for (size_t c = 0; c < width; ++c) out[c] = Value(a, c) + (Value(b, c) - Value(a, c)) * f;
+        }
+        if (width == 4) {
+            const double length = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2] + out[3] * out[3]);
+            for (size_t c = 0; c < 4; ++c) out[c] = length > 0 && std::isfinite(length) ? out[c] / length : (c == 3 ? 1.0 : 0.0);
+        }
+    }
+};
+
 struct UvTransform {
     double offsetU = 0, offsetV = 0, scaleU = 1, scaleV = 1, cosine = 1, sine = 0;
     void Apply(double& u, double& v) const
@@ -1702,6 +1823,7 @@ public:
         ReadNodes();
         for (size_t i : order_)
             if (const size_t mesh = root_["nodes"][i]["mesh"].AsIndex(); mesh < root_["meshes"].Size()) AddMesh(i, mesh);
+        if (options_.keepNodes) ReadAnimations();
     }
 
 private:
@@ -1804,6 +1926,19 @@ private:
         world_.resize(nodes.Size());
         const double s = options_.unitsPerMeter;
         const Affine toOutput = Scale({s, s, -s});
+        toOutput_ = toOutput;
+        fromOutput_ = Scale({1 / s, 1 / s, -1 / s});
+        nodeOf_.assign(nodes.Size(), kNoNode);
+        // The walk reaches a parent before its children, which is the order Model::nodes needs.
+        const auto keep = [&](size_t i, uint32_t parent) {
+            if (!options_.keepNodes) return;
+            dxm::Node node;
+            node.name = nodes[i]["name"].string;
+            node.parent = parent;
+            Decompose(toOutput_ * NodeTransform(nodes[i]) * fromOutput_, node.translation, node.rotation, node.scale);
+            nodeOf_[i] = uint32_t(out_.nodes.size());
+            out_.nodes.push_back(std::move(node));
+        };
         std::vector<bool> isChild(nodes.Size()), visited(nodes.Size());
         for (const Json& n : nodes.items)
             for (const Json& c : n["children"].items)
@@ -1813,6 +1948,7 @@ private:
             if (from >= nodes.Size() || visited[from]) return;
             world_[from] = toOutput * NodeTransform(nodes[from]);
             visited[from] = true;
+            keep(from, kNoNode);
             std::vector<size_t> stack{from};
             while (!stack.empty()) {
                 const size_t i = stack.back();
@@ -1824,6 +1960,7 @@ private:
                     if (c >= nodes.Size() || visited[c]) continue;
                     visited[c] = true;
                     world_[c] = world_[i] * NodeTransform(nodes[c]);
+                    keep(c, nodeOf_[i]);
                     stack.push_back(c);
                 }
             }
@@ -1868,14 +2005,134 @@ private:
         const double det = (skin.empty() ? world_[nodeIndex] : skin[0]).Det();
         if (det == 0 || !std::isfinite(det)) return Warn(name, "node transform is singular, mesh skipped");
 
+        // A movable part keeps its vertices relative to the node. A skinned mesh is not one: it stays in its rest pose.
+        const bool movable = skin.empty() && nodeOf_[nodeIndex] != kNoNode;
         TriangleList list;
+        // the order of the corners is the one for the mesh in place, so seen from the node alone it can be the wrong way round
+        list.mirroredLater = movable && (det < 0) != (toOutput_.Det() < 0);
         std::vector<uint32_t> materials;
         size_t noUv = 0;
-        for (const Json& primitive : mesh["primitives"].items) AddPrimitive(primitive, name, world_[nodeIndex], skin, det < 0, list, materials, noUv);
+        for (const Json& primitive : mesh["primitives"].items)
+            AddPrimitive(primitive, name, movable ? toOutput_ : world_[nodeIndex], skin, det < 0, list, materials, noUv);
         Warn(name, "zero-area triangles", list.degenerate);
         Warn(name, "corners without a normal got the face normal", list.badNormals);
         Warn(name, "parts without UVs", noUv);
+        const size_t before = out_.meshes.size();
         assembler_.Add(name, list, materials);
+        if (movable && out_.meshes.size() > before) out_.meshes.back().node = nodeOf_[nodeIndex];
+    }
+
+    void ReadAnimations()
+    {
+        const Json& nodes = root_["nodes"];
+        size_t budget = 1u << 20; // keys the whole file may hold, so a damaged file cannot ask for the moon
+        for (const Json& j : root_["animations"].items) {
+            Animation animation;
+            animation.name = j["name"].string;
+            struct Animated {
+                size_t node = 0;
+                bool has[3] = {};
+                Channel channels[3]; // translation, rotation, scale
+            };
+            std::vector<Animated> animated;
+            std::vector<size_t> slotOf(nodes.Size(), SIZE_MAX);
+            double begin = INFINITY, end = -INFINITY;
+            size_t skipped = 0;
+            for (const Json& c : j["channels"].items) {
+                const std::string& path = c["target"]["path"].string;
+                const size_t node = c["target"]["node"].AsIndex(), what = path == "translation" ? 0 : path == "rotation" ? 1 : path == "scale" ? 2 : 3;
+                if (what == 3 || node >= nodes.Size() || nodeOf_[node] == kNoNode) continue; // morph weights, or nothing to move
+                const Json& sampler = j["samplers"][c["sampler"].AsIndex()];
+                Channel channel;
+                channel.width = what == 1 ? 4 : 3;
+                const std::string& mode = sampler["interpolation"].string;
+                channel.mode = mode == "STEP" ? Channel::Step : mode == "CUBICSPLINE" ? Channel::Cubic : Channel::Linear;
+                channel.times = Access(sampler["input"], 1);
+                channel.values = Access(sampler["output"], channel.width);
+                bool ordered = channel.times && channel.values && channel.times.type == Float32 && channel.Keys() > 0;
+                for (size_t k = 0; ordered && k < channel.Keys(); ++k)
+                    ordered = std::isfinite(channel.Time(k)) && (k == 0 || channel.Time(k) >= channel.Time(k - 1));
+                if (!ordered) {
+                    ++skipped;
+                    continue;
+                }
+                if (slotOf[node] == SIZE_MAX) {
+                    slotOf[node] = animated.size();
+                    animated.emplace_back();
+                    animated.back().node = node;
+                }
+                Animated& a = animated[slotOf[node]];
+                a.has[what] = true;
+                a.channels[what] = channel;
+                begin = std::min(begin, channel.Time(0));
+                end = std::max(end, channel.Time(channel.Keys() - 1));
+            }
+            Warn(animation.name, "animation channels with damaged or unordered keys skipped", skipped);
+            if (animated.empty()) continue;
+            animation.duration = float(end - begin);
+
+            std::vector<double> times;
+            for (const Animated& a : animated) {
+                // What the node keeps where it has no channel. A node given as a matrix cannot be animated in glTF.
+                const Json &t = nodes[a.node]["translation"], &q = nodes[a.node]["rotation"], &s = nodes[a.node]["scale"];
+                const double rest[3][4] = {{t[size_t(0)].AsDouble(0), t[1].AsDouble(0), t[2].AsDouble(0), 0},
+                                           {q[size_t(0)].AsDouble(0), q[1].AsDouble(0), q[2].AsDouble(0), q[3].AsDouble(1)},
+                                           {s[size_t(0)].AsDouble(1), s[1].AsDouble(1), s[2].AsDouble(1), 0}};
+                const auto valuesAt = [&](double time, double v[3][4]) {
+                    for (int what = 0; what < 3; ++what) {
+                        if (a.has[what]) a.channels[what].At(time, v[what]);
+                        else std::copy(rest[what], rest[what] + 4, v[what]);
+                    }
+                };
+                // A track joins its keys with straight lines. Where the file wants a jump, a curve or a far
+                // turn, keys in between make the straight lines follow it.
+                times.clear();
+                for (int what = 0; what < 3 && times.size() <= budget; ++what) {
+                    if (!a.has[what]) continue;
+                    const Channel& c = a.channels[what];
+                    for (size_t k = 0; k < c.Keys() && times.size() <= budget; ++k) {
+                        times.push_back(c.Time(k));
+                        if (k + 1 == c.Keys()) break;
+                        const double next = c.Time(k + 1);
+                        if (c.mode == Channel::Step) {
+                            times.push_back(double(std::nextafter(float(next), -INFINITY))); // hold, then jump
+                            continue;
+                        }
+                        size_t steps = c.mode == Channel::Cubic ? 16 : 1;
+                        if (what == 1 && c.mode == Channel::Linear) {
+                            double cosine = 0;
+                            for (size_t i = 0; i < 4; ++i) cosine += c.Value(k, i) * c.Value(k + 1, i);
+                            const double turn = 2 * std::acos(std::min(std::abs(cosine), 1.0)) * 180 / 3.14159265358979323846;
+                            if (std::isfinite(turn)) steps = size_t(std::ceil(turn / 5.0));
+                        }
+                        for (size_t i = 1; i < steps; ++i) times.push_back(c.Time(k) + (next - c.Time(k)) * double(i) / double(steps));
+                    }
+                }
+                std::sort(times.begin(), times.end());
+                times.erase(std::unique(times.begin(), times.end()), times.end());
+                if (times.size() > budget) {
+                    Warn(animation.name, "animation has too many keys, the rest is left out");
+                    break;
+                }
+                budget -= times.size();
+
+                Track track;
+                track.node = nodeOf_[a.node];
+                track.times.resize(times.size());
+                track.translations.resize(times.size() * 3);
+                track.rotations.resize(times.size() * 4);
+                track.scales.resize(times.size() * 3);
+                for (size_t k = 0; k < times.size(); ++k) {
+                    double v[3][4];
+                    valuesAt(times[k], v);
+                    track.times[k] = float(times[k] - begin);
+                    Decompose(toOutput_ * FromTrs({v[0][0], v[0][1], v[0][2]}, v[1], {v[2][0], v[2][1], v[2][2]}) * fromOutput_, &track.translations[k * 3],
+                              &track.rotations[k * 4], &track.scales[k * 3]);
+                }
+                animation.tracks.push_back(std::move(track));
+            }
+            if (!animation.tracks.empty()) out_.animations.push_back(std::move(animation));
+        }
     }
 
     void AddPrimitive(const Json& primitive, const std::string& name, const Affine& world, const std::vector<Affine>& skin, bool swapWinding,
@@ -1981,6 +2238,8 @@ private:
     std::vector<uint32_t> textureOfImage_;
     std::vector<MaterialUv> materialUvs_;
     std::vector<Affine> world_;
+    Affine toOutput_, fromOutput_;
+    std::vector<uint32_t> nodeOf_; // glTF node -> Model::nodes, kNoNode without keepNodes
     std::vector<size_t> order_;
     std::vector<uint32_t> remap_;
 };
@@ -2129,59 +2388,6 @@ Affine LocalTransform(const Document& doc, const FbxNode& model, const Lcl& v)
 }
 
 Affine LocalTransform(const Document& doc, const FbxNode& model) { return LocalTransform(doc, model, LclValues(doc, model)); }
-
-// Inverse of a transform without translation.
-Affine InverseLinear(const Affine& a)
-{
-    const V3 c0 = a.Col(0), c1 = a.Col(1), c2 = a.Col(2);
-    const double s = 1 / a.Det();
-    const V3 r[3] = {Cross(c1, c2) * s, Cross(c2, c0) * s, Cross(c0, c1) * s};
-    Affine out;
-    for (int i = 0; i < 3; ++i) {
-        out.m[i][0] = r[i].x; out.m[i][1] = r[i].y; out.m[i][2] = r[i].z;
-    }
-    return out;
-}
-
-// Splits a transform into scale, then rotation, then translation. Exact for what a node holds:
-// a rotation of an axis-aligned scale.
-void Decompose(const Affine& m, float* translation, float* rotation, float* scale)
-{
-    V3 c[3] = {m.Col(0), m.Col(1), m.Col(2)};
-    double s[3];
-    for (int i = 0; i < 3; ++i) {
-        s[i] = std::sqrt(Dot(c[i], c[i]));
-        if (!(s[i] > 1e-30) || !std::isfinite(s[i])) { // a flattened axis: any direction will do
-            s[i] = 0;
-            c[i] = {};
-        } else {
-            c[i] = c[i] * (1 / s[i]);
-        }
-    }
-    if (m.Det() < 0) { // a mirror cannot be a rotation, so it goes into the scale
-        s[0] = -s[0];
-        c[0] = c[0] * -1.0;
-    }
-    for (int i = 0; i < 3; ++i)
-        if (s[i] == 0) c[i] = Cross(c[(i + 1) % 3], c[(i + 2) % 3]);
-    const double r[3][3] = {{c[0].x, c[1].x, c[2].x}, {c[0].y, c[1].y, c[2].y}, {c[0].z, c[1].z, c[2].z}};
-    double q[4];
-    const double trace = r[0][0] + r[1][1] + r[2][2];
-    if (trace > 0) {
-        const double k = std::sqrt(trace + 1) * 2;
-        q[3] = k / 4; q[0] = (r[2][1] - r[1][2]) / k; q[1] = (r[0][2] - r[2][0]) / k; q[2] = (r[1][0] - r[0][1]) / k;
-    } else {
-        const int i = r[0][0] > r[1][1] ? (r[0][0] > r[2][2] ? 0 : 2) : (r[1][1] > r[2][2] ? 1 : 2), j = (i + 1) % 3, k3 = (i + 2) % 3;
-        const double k = std::sqrt(std::max(0.0, 1 + r[i][i] - r[j][j] - r[k3][k3])) * 2;
-        q[i] = k / 4; q[3] = (r[k3][j] - r[j][k3]) / k; q[j] = (r[j][i] + r[i][j]) / k; q[k3] = (r[k3][i] + r[i][k3]) / k;
-    }
-    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    for (int i = 0; i < 4; ++i) rotation[i] = length > 0 && std::isfinite(length) ? float(q[i] / length) : (i == 3 ? 1.0f : 0.0f);
-    for (int i = 0; i < 3; ++i) {
-        translation[i] = float(m.m[i][3]);
-        scale[i] = float(s[i]);
-    }
-}
 
 // One curve of an animation: a value over time. FBX counts time in ticks.
 constexpr double kTicksPerSecond = 46186158000.0;

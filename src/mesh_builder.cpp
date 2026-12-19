@@ -48,6 +48,57 @@ private:
 };
 }
 
+// Inverse of a transform without translation.
+Affine InverseLinear(const Affine& a)
+{
+    const V3 c0 = a.Col(0), c1 = a.Col(1), c2 = a.Col(2);
+    const double s = 1 / a.Det();
+    const V3 r[3] = {Cross(c1, c2) * s, Cross(c2, c0) * s, Cross(c0, c1) * s};
+    Affine out;
+    for (int i = 0; i < 3; ++i) {
+        out.m[i][0] = r[i].x; out.m[i][1] = r[i].y; out.m[i][2] = r[i].z;
+    }
+    return out;
+}
+
+void Decompose(const Affine& m, float* translation, float* rotation, float* scale)
+{
+    V3 c[3] = {m.Col(0), m.Col(1), m.Col(2)};
+    double s[3];
+    for (int i = 0; i < 3; ++i) {
+        s[i] = std::sqrt(Dot(c[i], c[i]));
+        if (!(s[i] > 1e-30) || !std::isfinite(s[i])) { // a flattened axis: any direction will do
+            s[i] = 0;
+            c[i] = {};
+        } else {
+            c[i] = c[i] * (1 / s[i]);
+        }
+    }
+    if (m.Det() < 0) { // a mirror cannot be a rotation, so it goes into the scale
+        s[0] = -s[0];
+        c[0] = c[0] * -1.0;
+    }
+    for (int i = 0; i < 3; ++i)
+        if (s[i] == 0) c[i] = Cross(c[(i + 1) % 3], c[(i + 2) % 3]);
+    const double r[3][3] = {{c[0].x, c[1].x, c[2].x}, {c[0].y, c[1].y, c[2].y}, {c[0].z, c[1].z, c[2].z}};
+    double q[4];
+    const double trace = r[0][0] + r[1][1] + r[2][2];
+    if (trace > 0) {
+        const double k = std::sqrt(trace + 1) * 2;
+        q[3] = k / 4; q[0] = (r[2][1] - r[1][2]) / k; q[1] = (r[0][2] - r[2][0]) / k; q[2] = (r[1][0] - r[0][1]) / k;
+    } else {
+        const int i = r[0][0] > r[1][1] ? (r[0][0] > r[2][2] ? 0 : 2) : (r[1][1] > r[2][2] ? 1 : 2), j = (i + 1) % 3, k3 = (i + 2) % 3;
+        const double k = std::sqrt(std::max(0.0, 1 + r[i][i] - r[j][j] - r[k3][k3])) * 2;
+        q[i] = k / 4; q[3] = (r[k3][j] - r[j][k3]) / k; q[j] = (r[j][i] + r[i][j]) / k; q[k3] = (r[k3][i] + r[i][k3]) / k;
+    }
+    const double length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; ++i) rotation[i] = length > 0 && std::isfinite(length) ? float(q[i] / length) : (i == 3 ? 1.0f : 0.0f);
+    for (int i = 0; i < 3; ++i) {
+        translation[i] = float(m.m[i][3]);
+        scale[i] = float(s[i]);
+    }
+}
+
 void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate)
 {
     if (swapWinding) std::swap(b, c);
