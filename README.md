@@ -62,7 +62,7 @@ would rather link a library.
 | 9 | `.dxmesh` cooked format and hot reload | |
 | 10 | Meshlets and GPU culling | |
 | 11 | Meshes that bend: skin from FBX and GLB, up to four joints per vertex (flags, arms, tails) | Done |
-| 12 | Benchmark against FBX SDK, Assimp and ufbx | |
+| 12 | Measured against ufbx and cgltf; why not Assimp or the FBX SDK is under [Speed](#speed) | Done |
 
 Not supported yet: normal and other texture maps, vertex colours, shape keys (morph targets). A part that cannot be
 read is left out and reported in `Model::warnings`.
@@ -168,6 +168,43 @@ float4 position = mul(mul(float4(pos, 1), m), viewProj);  // m takes the place o
   two pictures are compared in the tests.
 - Checked against Blender: every vertex of a bent mesh is where Blender puts it, to 0.005 mm from GLB and 0.03 mm
   from FBX (`tests/blender_skin_reference.py`). Only files exported by Blender have been tried.
+
+## Speed
+
+Measured against two fast, widely used readers, [ufbx](https://github.com/ufbx/ufbx) for FBX and
+[cgltf](https://github.com/jkuhlmann/cgltf) for GLB. Both only read a file, so each was given the least code that
+turns its result into the same thing dx12model returns: world-space positions, normals and UVs with an index buffer.
+dx12model does more in that time: tangents, zero-area triangles removed, materials and their transparency mode.
+
+Time from a file in memory to vertices ready for the GPU, textures not decoded, median of 15 to 30 runs:
+
+| File | | dx12model | ufbx / cgltf | Peak memory |
+|---|---|---|---|---|
+| City map, FBX | 4.1 MB, 200,000 triangles | 65 ms | 70 ms | 77 MB / 42 MB |
+| Skinned character, FBX | 0.5 MB, 5,000 triangles | 4.2 ms | 3.7 ms | about the same |
+| Item box, FBX | 0.06 MB, 1,500 triangles | 1.0 ms | 0.8 ms | about the same |
+| Crowd, GLB | 16 MB, 57,000 triangles | 15 ms | 5.2 ms | not compared |
+| Small prop, GLB | 0.1 MB, 2,400 triangles | 0.8 ms | 0.33 ms | not compared |
+
+- A large FBX loads as fast as with ufbx, in about twice the memory. Small files are up to a quarter slower.
+- GLB is two to three times slower than cgltf, which hardly copies anything: it points into the file. For the models
+  of a game that is the difference between one millisecond and a third of one. The widest gap was a 2 MB file that
+  is mostly one embedded image: 0.8 ms against 0.06 ms.
+- Animation is the slow part of a large rigged file. The crowd's 800 bones take 130 ms from GLB (830,000 keys) and
+  300 ms from the same scene as FBX (980,000 keys), because every turn of more than five degrees gets keys in between.
+- dx12model is about 4,100 lines for FBX, GLB, textures and the D3D12 upload together. ufbx is 39,000 lines and cgltf
+  7,000; both read more of their format than dx12model does (ASCII FBX, older versions, morph targets).
+
+One desktop PC, Visual Studio `/O2`, files exported by Blender. The numbers say how the three compare, not how fast
+your machine will be.
+
+Assimp and the FBX SDK were not measured, and the numbers above say nothing about them:
+
+- Assimp first builds a scene of its own that covers some forty formats, and the readers above skip that step. They
+  were picked because they are hard to match; a comparison with Assimp would more likely flatter dx12model than test it.
+  It also needs CMake to build, which the rest of this project does without.
+- The FBX SDK is closed source and comes from Autodesk under its own licence, so a test that uses it could not be
+  kept in this repository or run by someone who has not installed it.
 
 ## Build and verify
 
