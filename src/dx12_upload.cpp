@@ -89,6 +89,7 @@ void CopyTexture(ID3D12GraphicsCommandList* commandList, const Image& image, con
 }
 
 bool Use16Bit(const Mesh& m) { return m.vertices.size() <= 0xFFFF; } // keeps 0xFFFF free as the strip-cut value
+bool Skinned(const Mesh& m) { return m.skin != kNoSkin && !m.vertices.empty() && m.influences.size() == m.vertices.size(); }
 }
 
 D3D12_INPUT_LAYOUT_DESC InputLayout()
@@ -102,6 +103,19 @@ D3D12_INPUT_LAYOUT_DESC InputLayout()
     return {kElements, UINT(sizeof kElements / sizeof kElements[0])};
 }
 
+D3D12_INPUT_LAYOUT_DESC SkinInputLayout()
+{
+    static const D3D12_INPUT_ELEMENT_DESC kElements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TANGENT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, offsetof(Vertex, tangent), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, uv), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"BLENDINDICES", 0, DXGI_FORMAT_R16G16B16A16_UINT, 1, offsetof(Influence, joints), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"BLENDWEIGHT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, offsetof(Influence, weights), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    };
+    return {kElements, UINT(sizeof kElements / sizeof kElements[0])};
+}
+
 HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const Model& model, GpuModel& out)
 {
     out = {};
@@ -111,7 +125,7 @@ HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, con
         const UINT64 vb = UINT64(m.vertices.size()) * sizeof(Vertex);
         const UINT64 ib = UINT64(m.indices.size()) * (Use16Bit(m) ? 2 : 4);
         if (vb > UINT32_MAX || ib > UINT32_MAX) return E_INVALIDARG;
-        total += vb + ((ib + 3) & ~UINT64(3));
+        total += vb + ((ib + 3) & ~UINT64(3)) + (Skinned(m) ? UINT64(m.influences.size()) * sizeof(Influence) : 0);
     }
     if (total == 0) return S_OK;
 
@@ -155,6 +169,11 @@ HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, con
             std::memcpy(mapped + offset, m.indices.data(), g.indexView.SizeInBytes);
         }
         offset += (UINT64(g.indexView.SizeInBytes) + 3) & ~UINT64(3);
+        if (Skinned(m)) {
+            g.skinView = {base + offset, UINT(m.influences.size() * sizeof(Influence)), UINT(sizeof(Influence))};
+            std::memcpy(mapped + offset, m.influences.data(), g.skinView.SizeInBytes);
+            offset += g.skinView.SizeInBytes;
+        }
         gpu.meshes.push_back(std::move(g));
     }
     for (const TextureCopy& c : copies)
@@ -177,7 +196,8 @@ HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, con
 void Bind(ID3D12GraphicsCommandList* commandList, const GpuMesh& mesh)
 {
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    commandList->IASetVertexBuffers(0, 1, &mesh.vertexView);
+    const D3D12_VERTEX_BUFFER_VIEW views[2] = {mesh.vertexView, mesh.skinView};
+    commandList->IASetVertexBuffers(0, mesh.skinView.SizeInBytes ? 2 : 1, views);
     commandList->IASetIndexBuffer(&mesh.indexView);
 }
 

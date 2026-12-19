@@ -11,6 +11,7 @@
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -395,6 +396,33 @@ def blender(exe, reference):
               f"largest distance from Blender {worst * 1000:.4f} mm")
 
 
+def shader(view, reference):
+    """A mesh that bends is bent by the viewer's shader. The same moment bent on the CPU and drawn as a still
+    mesh has to give the same picture; the debug layer must stay quiet."""
+    with open(reference, encoding="utf-8") as f:
+        data = json.load(f)
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in data["files"]:
+            path = os.path.join(os.path.dirname(reference), name)
+            if b"skin" not in subprocess.run([os.path.join(os.path.dirname(view), "dxmdump.exe"), path, "--mesh", "--skin"], capture_output=True, timeout=120).stdout:
+                continue
+            worst = 0
+            for seconds in ("0", "0.5", "1.3", "1.9"):
+                shots = []
+                for opts in ((), ("--cpu-skin",)):
+                    shot = os.path.join(tmp, "shot.bmp")
+                    r = subprocess.run([view, path, "--shot", shot, "--time", seconds, "--debug", *opts], capture_output=True, timeout=120)
+                    assert r.returncode == 0, f"{name} at {seconds} s {opts}: {r.stdout.decode(errors='replace')} {r.stderr.decode(errors='replace')}"
+                    with open(shot, "rb") as f:
+                        shots.append(f.read()[54:])
+                gpu, cpu = shots
+                assert sum(1 for i in range(0, len(gpu), 4) if gpu[i:i + 4] != gpu[:4]) > 1000, f"{name} at {seconds} s: nothing drawn"
+                differing = sum(1 for i in range(0, len(gpu), 4) if gpu[i:i + 3] != cpu[i:i + 3])
+                assert differing <= 20 and max(abs(a - b) for a, b in zip(gpu, cpu)) <= 2, f"{name} at {seconds} s: {differing} pixels differ between the shader and the CPU"
+                worst = max(worst, differing)
+            print(f"{name}: ok, the shader bends it as the CPU does, at most {worst} pixels apart")
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     exe = os.path.abspath(sys.argv[1])
@@ -405,3 +433,6 @@ if __name__ == "__main__":
         damaged_glb(exe, tmp)
     for ref in sys.argv[2:]:
         blender(exe, ref)
+        view = os.path.join(os.path.dirname(exe), "dxmview.exe")
+        if os.path.exists(view):
+            shader(view, ref)

@@ -30,6 +30,20 @@ SamplerState wrap : register(s0);
 struct VSIn { float3 pos : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD; };
 struct VSOut { float4 pos : SV_POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; };
 VSOut VS(VSIn i) { VSOut o; o.pos = mul(mul(float4(i.pos, 1), world), viewProj); o.normal = mul(i.normal, (float3x3)normalWorld); o.uv = i.uv; return o; }
+// A mesh that bends: every vertex is pulled by up to four joints. bones holds what dxm::SkinMatrices wrote.
+struct Bone { row_major float4x4 m; };
+StructuredBuffer<Bone> bones : register(t1);
+struct SkinIn { float3 pos : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; };
+VSOut VSSkin(SkinIn i) {
+    float4x4 m = bones[i.joints.x].m * i.weights.x + bones[i.joints.y].m * i.weights.y + bones[i.joints.z].m * i.weights.z + bones[i.joints.w].m * i.weights.w;
+    VSOut o;
+    o.pos = mul(mul(float4(i.pos, 1), m), viewProj);
+    // The cofactors keep a normal upright when a joint is scaled unevenly, as dxm::SkinVertices does.
+    float3 x = m[0].xyz, y = m[1].xyz, z = m[2].xyz;
+    o.normal = normalize(mul(i.normal, float3x3(cross(y, z), cross(z, x), cross(x, y))));
+    o.uv = i.uv;
+    return o;
+}
 float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
     float4 base = color * lerp(1, diffuseMap.Sample(wrap, i.uv), alpha.x);
     if (alpha.y >= 0) clip(base.a - alpha.y);
@@ -91,7 +105,20 @@ struct Playback {
     uint32_t animation;
     std::vector<float> pose;
 
+    std::vector<float> joints;       // scratch for one skin
+    std::vector<dxm::Vertex> bent;   // scratch for one mesh
+
     explicit Playback(const dxm::Model& m) : model(m), animation(m.animations.empty() ? dxm::kRestPose : 0), pose(m.nodes.size() * 16) {}
+
+    // The vertices of a mesh that bends, where the pose `p` puts them.
+    const std::vector<dxm::Vertex>& Bent(const dxm::Mesh& m, const float* p)
+    {
+        joints.resize(model.skins[m.skin].joints.size() * 16);
+        bent.resize(m.vertices.size());
+        dxm::SkinMatrices(model, m.skin, p, joints.data());
+        dxm::SkinVertices(m, joints.data(), bent.data());
+        return bent;
+    }
 
     const float* At(float seconds)
     {
@@ -109,6 +136,14 @@ struct Playback {
         for (int s = 0; s <= steps; ++s) {
             const float* p = At(steps ? Duration() * float(s) / float(steps + 1) : 0.0f);
             for (const dxm::Mesh& m : model.meshes) {
+                if (m.skin != dxm::kNoSkin) { // its box says nothing about where the joints take it
+                    for (const dxm::Vertex& vertex : Bent(m, p)) {
+                        const XMVECTOR v = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(vertex.position));
+                        box.lo = XMVectorMin(box.lo, v);
+                        box.hi = XMVectorMax(box.hi, v);
+                    }
+                    continue;
+                }
                 const XMMATRIX world = m.node == dxm::kNoNode ? XMMatrixIdentity() : XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(p + size_t(m.node) * 16));
                 for (int corner = 0; corner < 8; ++corner) {
                     const XMVECTOR v = XMVector3TransformCoord(XMVectorSet((corner & 1 ? m.boundsMax : m.boundsMin)[0], (corner & 2 ? m.boundsMax : m.boundsMin)[1],
@@ -134,7 +169,10 @@ struct Renderer {
     ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, srvHeap;
     ComPtr<ID3D12Resource> color, depth;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso[2][2]; // [blended][double-sided]
+    ComPtr<ID3D12PipelineState> pso[2][2][2]; // [skinned][blended][double-sided]
+    ComPtr<ID3D12Resource> bones;             // the joint matrices of every skinned mesh, rewritten each frame
+    float* bonesMapped = nullptr;
+    std::vector<UINT64> bonesOffset;          // per mesh, in bytes
 
     void Init(bool debug)
     {
@@ -206,7 +244,10 @@ struct Renderer {
     void CreatePipeline()
     {
         const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
-        D3D12_ROOT_PARAMETER params[2]{};
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; // bones, t1
+        params[2].Descriptor.ShaderRegister = 1;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -219,12 +260,12 @@ struct Renderer {
         sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         sampler.MaxLOD = D3D12_FLOAT32_MAX;
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rs{2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        D3D12_ROOT_SIGNATURE_DESC rs{3, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
         ComPtr<ID3DBlob> blob, errors;
         Check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "D3D12SerializeRootSignature");
         Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "CreateRootSignature");
 
-        const auto vs = Compile("VS", "vs_5_0"), ps = Compile("PS", "ps_5_0");
+        const auto vs = Compile("VS", "vs_5_0"), vsSkin = Compile("VSSkin", "vs_5_0"), ps = Compile("PS", "ps_5_0");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root.Get();
         d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -255,7 +296,11 @@ struct Renderer {
             }
             for (int doubleSided = 0; doubleSided < 2; ++doubleSided) {
                 d.RasterizerState.CullMode = doubleSided ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
-                Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso[blended][doubleSided])), "CreateGraphicsPipelineState");
+                for (int skinned = 0; skinned < 2; ++skinned) {
+                    d.VS = skinned ? D3D12_SHADER_BYTECODE{vsSkin->GetBufferPointer(), vsSkin->GetBufferSize()} : D3D12_SHADER_BYTECODE{vs->GetBufferPointer(), vs->GetBufferSize()};
+                    d.InputLayout = skinned ? dxm::dx12::SkinInputLayout() : dxm::dx12::InputLayout();
+                    Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso[skinned][blended][doubleSided])), "CreateGraphicsPipelineState");
+                }
             }
         }
     }
@@ -278,6 +323,31 @@ struct Renderer {
             handle.ptr += device->GetDescriptorHandleIncrementSize(h.Type);
             device->CreateShaderResourceView(texture.Get(), texture ? nullptr : &none, handle);
         }
+    }
+
+    // Room for the joint matrices of every mesh that bends. The buffer stays mapped: each frame is drawn and
+    // waited for before the next one writes to it.
+    void CreateBones(const dxm::Model& model)
+    {
+        UINT64 bytes = 0;
+        bonesOffset.assign(model.meshes.size(), 0);
+        for (size_t i = 0; i < model.meshes.size(); ++i) {
+            if (model.meshes[i].skin == dxm::kNoSkin) continue;
+            bonesOffset[i] = bytes;
+            bytes += UINT64(model.skins[model.meshes[i].skin].joints.size()) * 64;
+        }
+        if (!bytes) return;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = bytes;
+        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&bones)), "bone buffer");
+        const D3D12_RANGE noRead{0, 0};
+        Check(bones->Map(0, &noRead, reinterpret_cast<void**>(&bonesMapped)), "bone buffer map");
     }
 
     void Barrier(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
@@ -343,6 +413,9 @@ struct Renderer {
         const UINT srvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         Constants c;
+        bool skinned = false; // the mesh being drawn bends
+        for (size_t i = 0; i < model.meshes.size(); ++i)
+            if (gpu.meshes[i].skinView.SizeInBytes) dxm::SkinMatrices(model, model.meshes[i].skin, pose, bonesMapped + bonesOffset[i] / 4);
         XMStoreFloat4x4(&c.viewProj, vp);
         XMStoreFloat4(&c.lightMode, XMVectorSetW(XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0)), normals ? 1.0f : 0.0f));
         const auto draw = [&](const dxm::SubMesh& s) {
@@ -354,7 +427,7 @@ struct Renderer {
             D3D12_GPU_DESCRIPTOR_HANDLE srv = srvHeap->GetGPUDescriptorHandleForHeapStart();
             if (textured) srv.ptr += UINT64(material.diffuseTexture + 1) * srvStep;
             list->SetGraphicsRootDescriptorTable(1, srv);
-            list->SetPipelineState(pso[blended][material.doubleSided].Get());
+            list->SetPipelineState(pso[skinned][blended][material.doubleSided].Get());
             list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
             dxm::dx12::Draw(list.Get(), s);
         };
@@ -366,6 +439,8 @@ struct Renderer {
             XMStoreFloat4x4(&c.world, world);
             XMStoreFloat4x4(&c.normalWorld, XMMatrixTranspose(XMMatrixInverse(nullptr, world)));
             dxm::dx12::Bind(list.Get(), gpu.meshes[i]);
+            skinned = gpu.meshes[i].skinView.SizeInBytes != 0;
+            if (skinned) list->SetGraphicsRootShaderResourceView(2, bones->GetGPUVirtualAddress() + bonesOffset[i]);
         };
         for (size_t i = 0; i < gpu.meshes.size(); ++i) {
             place(i);
@@ -516,13 +591,15 @@ int wmain(int argc, wchar_t** argv)
 {
     const wchar_t* shot = nullptr;
     dxm::ModelOptions options;
-    bool normals = false, debug = false, usage = argc < 2;
+    bool normals = false, debug = false, cpuSkin = false, usage = argc < 2;
     float time = 0;
     options.keepNodes = true; // so that animated parts can move; a still model looks the same either way
+    options.keepSkin = true;  // and meshes with a skeleton can bend
     for (int i = 2; i < argc; ++i) {
         const auto is = [&](const wchar_t* name) { return !std::wcscmp(argv[i], name); };
         if (is(L"--normals")) normals = true;
         else if (is(L"--debug")) debug = true;
+        else if (is(L"--cpu-skin")) cpuSkin = true;
         else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
         else if (is(L"--textures") && i + 1 < argc) options.textureDirs.emplace_back(argv[++i]);
         else if (is(L"--yaw") && i + 1 < argc) g_camera.yaw = float(_wtof(argv[++i]));
@@ -532,7 +609,7 @@ int wmain(int argc, wchar_t** argv)
         else usage = true;
     }
     if (usage) {
-        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--time SECONDS] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug]\n", stderr);
+        std::fputs("usage: dxmview <file.fbx|file.glb> [--shot out.bmp] [--time SECONDS] [--textures DIR] [--yaw DEG] [--pitch DEG] [--zoom F] [--normals] [--debug] [--cpu-skin]\n", stderr);
         return 2;
     }
 
@@ -549,6 +626,20 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
 
+    Playback play(model);
+    const Box scene = play.Reach();
+    if (cpuSkin) {
+        // For checking the shader: bend on the CPU at the one moment that is drawn, and draw the result as a
+        // mesh that does not bend. The picture must be the one the shader makes.
+        const float* p = play.At(time);
+        for (dxm::Mesh& m : model.meshes) {
+            if (m.skin == dxm::kNoSkin) continue;
+            m.vertices = play.Bent(m, p);
+            m.skin = dxm::kNoSkin;
+            m.influences.clear();
+        }
+    }
+
     Renderer r;
     r.Init(debug);
     dxm::dx12::GpuModel gpu;
@@ -556,11 +647,10 @@ int wmain(int argc, wchar_t** argv)
     r.ExecuteAndWait();
     gpu.ReleaseUploadBuffer();
     r.CreateTextureViews(gpu);
+    r.CreateBones(model);
     const auto loaded = std::count_if(gpu.textures.begin(), gpu.textures.end(), [](const auto& t) { return t != nullptr; });
     std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(gpu.bytes) / 1048576.0, size_t(loaded), gpu.textures.size());
 
-    Playback play(model);
-    const Box scene = play.Reach();
     for (const dxm::Animation& a : model.animations) std::printf("animation \"%s\": %.2f s, %zu moving parts\n", a.name.c_str(), a.duration, a.tracks.size());
     if (shot) {
         r.Reset();

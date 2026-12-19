@@ -10,6 +10,7 @@ namespace dx12 {
 struct GpuMesh {
     D3D12_VERTEX_BUFFER_VIEW vertexView{};
     D3D12_INDEX_BUFFER_VIEW indexView{};
+    D3D12_VERTEX_BUFFER_VIEW skinView{}; // Mesh::influences, for a mesh that bends; SizeInBytes is 0 otherwise
     std::vector<SubMesh> subMeshes;
 };
 
@@ -26,10 +27,13 @@ struct GpuModel {
 };
 
 D3D12_INPUT_LAYOUT_DESC InputLayout();
+// The same, plus BLENDINDICES (uint4) and BLENDWEIGHT (float4) from a second vertex buffer: GpuMesh::skinView.
+D3D12_INPUT_LAYOUT_DESC SkinInputLayout();
 
 // Afterwards textures are in PIXEL_SHADER_RESOURCE state.
 HRESULT Upload(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const Model& model, GpuModel& out);
 
+// Sets the vertex and index buffers. A mesh that bends also gets its skin buffer, in slot 1.
 void Bind(ID3D12GraphicsCommandList* commandList, const GpuMesh& mesh);
 void Draw(ID3D12GraphicsCommandList* commandList, const SubMesh& subMesh, UINT instances = 1);
 }
