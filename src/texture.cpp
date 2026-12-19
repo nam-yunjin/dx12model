@@ -86,5 +86,14 @@ void LoadTextures(Model& model, const fs::path& modelFile, const ModelOptions& o
         model.textures[i].embedded = {};
         if (!problems[i].empty()) model.warnings.push_back({model.textures[i].path, problems[i], 1});
     }
+    for (Material& m : model.materials) {
+        if (m.detectAlpha && m.alphaMode == AlphaMode::Opaque && m.diffuseTexture < model.textures.size()) {
+            // Below the range it is compression noise. Above it the whole picture would vanish, so the
+            // channel holds something other than opacity.
+            const float holes = model.textures[m.diffuseTexture].image.transparency;
+            if (holes >= 0.005f && holes < 0.98f) m.alphaMode = AlphaMode::Mask;
+        }
+        m.detectAlpha = false;
+    }
 }
 }

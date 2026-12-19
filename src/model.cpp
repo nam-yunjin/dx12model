@@ -362,6 +362,15 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
             m.name = ObjectName(doc, *o);
             const V3 d = PVec(doc, *o, "DiffuseColor", {0.8, 0.8, 0.8});
             m.diffuse[0] = float(d.x); m.diffuse[1] = float(d.y); m.diffuse[2] = float(d.z);
+            // Exporters disagree here: some write Opacity, others only how much light passes through.
+            const V3 through = PVec(doc, *o, "TransparentColor", {1, 1, 1});
+            double opacity = 1 - PDouble(doc, *o, "TransparencyFactor", 0) * (through.x + through.y + through.z) / 3;
+            if (FindP(doc, *o, "Opacity")) opacity = PDouble(doc, *o, "Opacity", 1);
+            // a fully invisible material is an exporter's default, not what the artist saw
+            if (opacity > 0 && opacity < 1) {
+                m.diffuse[3] = m.textureTint[3] = float(opacity);
+                m.alphaMode = AlphaMode::Blend;
+            }
             out.materials.push_back(std::move(m));
         }
     }
@@ -372,7 +381,7 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
         std::vector<uint32_t> materials;
     };
     std::unordered_map<int64_t, Links> models;
-    std::vector<std::pair<uint32_t, int64_t>> diffuseLinks;
+    std::vector<std::pair<uint32_t, int64_t>> diffuseLinks, alphaLinks;
     std::unordered_map<int64_t, const Node*> videoOfTexture;
     for (const Node* c = doc.FirstChild(*connections); c; c = doc.NextSibling(*c)) {
         if (c->propCount < 3) continue;
@@ -387,13 +396,17 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
         } else if (kind == "OP" && child->second->name == "Texture" && parent->second->name == "Material" && c->propCount > 3 &&
                    doc.Prop(*c, 3)->AsString() == "DiffuseColor") {
             diffuseLinks.push_back({materialIndex[parentId], childId});
+        } else if (kind == "OP" && child->second->name == "Texture" && parent->second->name == "Material" && c->propCount > 3 &&
+                   (doc.Prop(*c, 3)->AsString() == "TransparentColor" || doc.Prop(*c, 3)->AsString() == "TransparencyFactor")) {
+            alphaLinks.push_back({materialIndex[parentId], childId});
         } else if (kind == "OO" && child->second->name == "Video" && parent->second->name == "Texture") {
             videoOfTexture[parentId] = child->second;
         }
     }
 
     std::unordered_map<std::string, uint32_t> textureIndex;
-    for (const auto& [material, textureId] : diffuseLinks) {
+    // Index into out.textures of the image a Texture node shows, or kNoTexture; `add` appends it if it is new.
+    const auto textureOf = [&](int64_t textureId, bool add) {
         const Node& node = *byId[textureId];
         const Property* file = ChildProp(doc, node, "RelativeFilename");
         if (!file || file->AsString().empty()) file = ChildProp(doc, node, "FileName");
@@ -402,15 +415,25 @@ void BuildModel(const Document& doc, Model& out, const ModelOptions& options)
         const std::string_view embedded = content ? content->AsString() : std::string_view{};
         Texture t;
         if (file) t.path = std::string(file->AsString());
-        if (t.path.empty() && embedded.empty()) continue;
+        if (t.path.empty() && embedded.empty()) return kNoTexture;
         const std::string key = t.path + '\0' + (embedded.empty() ? "" : std::to_string(doc.IndexOf(*video->second)));
-        const auto [it, isNew] = textureIndex.try_emplace(key, uint32_t(out.textures.size()));
-        if (isNew) {
-            t.embedded.assign(embedded.begin(), embedded.end());
-            out.textures.push_back(std::move(t));
+        const auto found = textureIndex.find(key);
+        if (found != textureIndex.end()) return found->second;
+        if (!add) return kNoTexture;
+        t.embedded.assign(embedded.begin(), embedded.end());
+        out.textures.push_back(std::move(t));
+        return textureIndex[key] = uint32_t(out.textures.size() - 1);
+    };
+    for (const auto& [material, textureId] : diffuseLinks) out.materials[material].diffuseTexture = textureOf(textureId, true);
+    for (const auto& [material, textureId] : alphaLinks) {
+        Material& m = out.materials[material];
+        if (m.diffuseTexture != kNoTexture && textureOf(textureId, false) == m.diffuseTexture) {
+            if (m.alphaMode == AlphaMode::Opaque) m.alphaMode = AlphaMode::Mask;
+        } else {
+            out.warnings.push_back({m.name, "opacity texture that is not the colour texture's alpha is ignored", 1});
         }
-        out.materials[material].diffuseTexture = it->second;
     }
+    for (Material& m : out.materials) m.detectAlpha = options.detectAlpha && m.diffuseTexture != kNoTexture && m.alphaMode == AlphaMode::Opaque;
 
     const Affine axes = AxisConversion(doc, options.unitsPerMeter);
     MeshAssembler assembler(out);

@@ -119,9 +119,14 @@ void PrintMeshes(const dxm::Model& model, double loadMs)
                     m.boundsMax[0], m.boundsMax[1], m.boundsMax[2]);
     }
     std::printf("materials    %zu\n", model.materials.size());
+    for (const dxm::Material& m : model.materials) {
+        if (m.alphaMode == dxm::AlphaMode::Mask) std::printf("alpha        %s: mask, cutoff %g\n", m.name.c_str(), m.alphaCutoff);
+        if (m.alphaMode == dxm::AlphaMode::Blend) std::printf("alpha        %s: blend, %g\n", m.name.c_str(), m.diffuse[3]);
+    }
     for (const dxm::Texture& t : model.textures)
-        std::printf("texture      %s: %ux%u, %zu mips, format %d, %s\n", t.path.c_str(), t.image.width, t.image.height, t.image.levels.size(),
-                    int(t.image.format), t.image.empty() ? "not loaded" : t.file.empty() ? "embedded" : t.file.filename().u8string().c_str());
+        std::printf("texture      %s: %ux%u, %zu mips, format %d, %s, %.1f%% transparent\n", t.path.c_str(), t.image.width, t.image.height, t.image.levels.size(),
+                    int(t.image.format), t.image.empty() ? "not loaded" : t.file.empty() ? "embedded" : t.file.filename().u8string().c_str(),
+                    double(t.image.transparency) * 100);
     for (const dxm::Warning& w : model.warnings) std::printf("warning      %s: %s (%zu)\n", w.source.c_str(), w.message.c_str(), w.count);
     std::printf("load         %.3f ms\n", loadMs);
 }

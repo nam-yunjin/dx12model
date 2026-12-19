@@ -229,6 +229,16 @@ def rendering(view, tmp):
     assert run(back, "--yaw", "180").at(.1, .1) != sky, "double-sided back face must be visible"
     back.j["materials"][0]["doubleSided"] = False
     assert run(back, "--yaw", "180").at(.1, .1) == sky
+
+    def faded(mode, **extra):
+        g = textured(baseColorFactor=[1, 1, 1, 0.4])
+        g.j["materials"][0].update(alphaMode=mode, **extra)
+        return run(g)
+    expect(faded("OPAQUE"), (RED, GREEN, BLUE, GREY), "OPAQUE ignores alpha")
+    expect(faded("MASK", alphaCutoff=0.3), (RED, GREEN, BLUE, GREY), "MASK above the cutoff")
+    assert faded("MASK").at(.15, .15) == sky, "MASK below the default cutoff of 0.5"
+    got, want = faded("BLEND").at(.15, .15), [0.4 * a + 0.6 * b for a, b in zip(lit(GREY), sky)]
+    assert all(abs(a - b) <= 2 for a, b in zip(got, want)), ("BLEND", got, want)
     print("rendering: ok")
 
 

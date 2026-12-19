@@ -100,7 +100,6 @@ public:
         ReadNodes();
         for (size_t i : order_)
             if (const size_t mesh = root_["nodes"][i]["mesh"].AsIndex(); mesh < root_["meshes"].Size()) AddMesh(i, mesh);
-        Warn("", "transparent materials are treated as opaque", ignoredAlpha_);
     }
 
 private:
@@ -178,7 +177,11 @@ private:
             m.name = j["name"].string;
             for (size_t i = 0; i < 4; ++i) m.diffuse[i] = m.textureTint[i] = float(factor[i].AsDouble(1));
             m.doubleSided = j["doubleSided"].AsBool();
-            if (const std::string& mode = j["alphaMode"].string; !mode.empty() && mode != "OPAQUE") ++ignoredAlpha_;
+            if (const std::string& mode = j["alphaMode"].string; mode == "MASK" || mode == "BLEND") {
+                m.alphaMode = mode == "MASK" ? AlphaMode::Mask : AlphaMode::Blend;
+                const double cutoff = j["alphaCutoff"].AsDouble(0.5);
+                if (cutoff >= 0 && cutoff <= 1) m.alphaCutoff = float(cutoff);
+            }
             MaterialUv uv;
             if (texture.Exists()) {
                 m.diffuseTexture = TextureFor(texture["index"].AsIndex());
@@ -378,7 +381,6 @@ private:
     std::vector<Affine> world_;
     std::vector<size_t> order_;
     std::vector<uint32_t> remap_;
-    size_t ignoredAlpha_ = 0;
 };
 }
 

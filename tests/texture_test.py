@@ -3,7 +3,7 @@
     python -I tests/texture_test.py build/dxmview.exe [folder with .dds files]
 
 Draws a square with known images and compares pixels of the rendered frame with values computed here:
-orientation, sRGB, every file format, embedded images, file lookup, mip levels and damaged files.
+orientation, sRGB, every file format, embedded images, file lookup, mip levels, damaged files and transparency.
 With a folder, additionally uploads every .dds in it.
 """
 import math
@@ -26,18 +26,24 @@ def picture(x, y):
     return ((RED, GREEN), (BLUE, GREY))[y >= N // 2][x >= N // 2]
 
 
-def png():
+def cut(x):
+    """Alpha of the pictures used for transparency: the left half is see-through."""
+    return 0 if x < N // 2 else 255
+
+
+def png(alpha=None):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    rows = b"".join(b"\0" + bytes(c for x in range(N) for c in picture(x, y)) for y in range(N))
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+    rows = b"".join(b"\0" + bytes(c for x in range(N) for c in picture(x, y) + ((alpha(x),) if alpha else ())) for y in range(N))
+    head = struct.pack(">IIBBBBB", N, N, 8, 6 if alpha else 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def tga(bytes_per_pixel=3, rle=False, top_down=False):
+def tga(bytes_per_pixel=3, rle=False, top_down=False, alpha=lambda x: 255):
     out = struct.pack("<BBBHHBHHHHBB", 0, 0, 10 if rle else 2, 0, 0, 0, 0, 0, N, N, bytes_per_pixel * 8,
                       (0x20 if top_down else 0) | (8 if bytes_per_pixel == 4 else 0))
     for y in range(N) if top_down else reversed(range(N)):
-        row = [bytes(reversed(picture(x, y))) + b"\xff" * (bytes_per_pixel - 3) for x in range(N)]
+        row = [bytes(reversed(picture(x, y))) + bytes([alpha(x)]) * (bytes_per_pixel - 3) for x in range(N)]
         if rle:
             out += bytes([0x80 | (N // 2 - 1)]) + row[0] + bytes([N // 2 - 1]) + b"".join(row[N // 2:])
         else:
@@ -57,15 +63,34 @@ def fourcc(cc):
 BGRA = struct.pack("<8I", 32, 0x41, 0, 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000)
 
 
-def bc1():
-    def block(c):
+BLOCKS = ((RED, 0), (GREEN, N // 2), (BLUE, 0), (GREY, N // 2))  # colour and x of the four 4x4 blocks of the picture
+
+
+def bc1(alpha=None):
+    def block(c, x):
         v = round(c[0] * 31 / 255) << 11 | round(c[1] * 63 / 255) << 5 | round(c[2] * 31 / 255)
-        return struct.pack("<HHI", v, v, 0)
-    return block(RED) + block(GREEN) + block(BLUE) + block(GREY)
+        return struct.pack("<HHI", v, v, 0 if not alpha or alpha(x) else 0xFFFFFFFF)  # equal colours: index 3 is transparent
+    return b"".join(block(c, x) for c, x in BLOCKS)
 
 
-def bgra():
-    return b"".join(bytes(reversed(picture(x, y))) + b"\xff" for y in range(N) for x in range(N))
+def bc3(alpha):
+    return b"".join(bytes([alpha(x), alpha(x)]) + bytes(6) + bc1()[i * 8:i * 8 + 8] for i, (_, x) in enumerate(BLOCKS))
+
+
+def bc7(alpha):
+    """Mode 6 blocks of one colour: 7 bits per channel for each end point, then one shared low bit."""
+    out = b""
+    for c, x in BLOCKS:
+        low = alpha(x) & 1
+        block = 1 << 6 | low << 63 | low << 64
+        for i, v in enumerate((*c, alpha(x))):
+            block |= (v >> 1) << (7 + 14 * i) | (v >> 1) << (14 + 14 * i)
+        out += block.to_bytes(16, "little")
+    return out
+
+
+def bgra(alpha=lambda x: 255):
+    return b"".join(bytes(reversed(picture(x, y))) + bytes([alpha(x)]) for y in range(N) for x in range(N))
 
 
 def lit(c):
@@ -174,6 +199,56 @@ def main(exe, dds_dir):
         got, want = run(square([(100, "c.tga", checker)], tile=64.0))[0].at(0.1, 0.1), lit((188, 188, 188))
         assert all(abs(a - b) <= 2 for a, b in zip(got, want)), ("mip levels", got, want)
         print("sharing and mip levels: ok")
+
+        dump = os.path.join(os.path.dirname(exe), "dxmdump.exe")
+
+        def described(top):
+            write_fbx(model, top)
+            r = subprocess.run([dump, model, "--mesh"], capture_output=True, timeout=120)
+            assert r.returncode == 0, r
+            return r.stdout.decode("utf-8", "replace")
+
+        def with_material(top, *props):
+            next(o for o in top[1][2] if o[0] == "Material")[2].append(("Properties70", [], list(props)))
+            return top
+
+        # a texture with see-through texels cuts holes, whether the file says so or not
+        sky = run(square([]))[0].at(-0.8, -0.45)
+        bc7_head = struct.pack("<5I", 98, 3, 0, 1, 0)
+        holes = {"cut.png": png(cut), "cut.tga": tga(4, alpha=cut), "cut_rle.tga": tga(4, True, True, cut), "cut_bgra.dds": dds(N, N, [bgra(cut)], BGRA),
+                 "cut_bc1.dds": dds(N, N, [bc1(cut)], fourcc(b"DXT1")), "cut_bc3.dds": dds(N, N, [bc3(cut)], fourcc(b"DXT5")),
+                 "cut_bc7.dds": dds(N, N, [bc7(cut)], fourcc(b"DX10"), bc7_head)}
+        for name, data in holes.items():
+            frame = run(square([(100, name, data)]))[0]
+            eps = 8 if "bc1" in name or "bc3" in name else 2
+            for dx, dy, c in ((.15, -.15, GREEN), (.15, .15, GREY)):
+                assert all(abs(a - b) <= eps for a, b in zip(frame.at(dx, dy), lit(c))), (name, frame.at(dx, dy), lit(c))
+            assert frame.at(-.15, -.15) == sky and frame.at(-.15, .15) == sky, (name, "the left half must be cut out", frame.at(-.15, .15), sky)
+            assert "alpha        mat0: mask, cutoff 0.5" in described(square([(100, name, data)])), name
+        solid = {"full_bc3.dds": dds(N, N, [bc3(lambda x: 255)], fourcc(b"DXT5")), "full_bc7.dds": dds(N, N, [bc7(lambda x: 255)], fourcc(b"DX10"), bc7_head),
+                 "full.tga": tga(4), "full.png": png(lambda x: 255)}
+        for name, data in solid.items():
+            expect_picture(run(square([(100, name, data)]))[0], name, 8 if "bc3" in name else 2)
+            assert "alpha   " not in described(square([(100, name, data)])), name
+
+        def linked(other):
+            top = square([(100, "nowhere.png", None), (102, other, None)])
+            top[2][2][-1] = ("C", ["OP", 102, 10, "TransparentColor"], [])
+            return described(top)
+        assert "alpha        mat0: mask" in linked("nowhere.png"), "the colour texture is also linked as opacity"
+        assert "alpha   " not in linked("other.png") and "opacity texture" in linked("other.png")
+
+        # material opacity blends
+        P = lambda name, *v: ("P", [name, "", "", "", *v], [])  # noqa: E731
+        for props, want in (([P("Opacity", 0.5)], 0.5), ([P("TransparencyFactor", 0.25)], 0.75), ([P("TransparencyFactor", 1.0), P("TransparentColor", 0.5, 0.5, 0.5)], 0.5),
+                            ([P("TransparencyFactor", 1.0), P("TransparentColor", 0.0, 0.0, 0.0)], None), ([P("TransparencyFactor", 1.0)], None),
+                            ([P("Opacity", 1.0), P("TransparencyFactor", 0.0)], None)):
+            text = described(with_material(square([]), *props))
+            assert (f"alpha        mat0: blend, {want:g}" in text) if want else "alpha   " not in text, (props, text)
+        solid_grey = run(square([]))[0].at(.1, .1)
+        glass = run(with_material(square([]), P("Opacity", 0.5)))[0].at(.1, .1)
+        assert all(abs(g - (a + b) / 2) <= 2 for g, a, b in zip(glass, solid_grey, sky)), ("blend", glass, solid_grey, sky)
+        print("transparency: ok")
 
         if dds_dir:
             names = sorted(n for n in os.listdir(dds_dir) if n.lower().endswith(".dds"))

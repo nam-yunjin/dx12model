@@ -48,17 +48,29 @@ struct Texture {
     Image image;                   // empty() if not loaded
 };
 
+// How the alpha of a material is used. Alpha is diffuse[3], or textureTint[3] * the texture's alpha.
+enum class AlphaMode : uint8_t {
+    Opaque, // ignore alpha
+    Mask,   // leaves, fences: draw like Opaque, but discard pixels with alpha < Material::alphaCutoff
+    Blend,  // glass: blend over what is behind, after everything else and without writing depth
+};
+
 struct Material {
     std::string name;
     float diffuse[4] = {0.8f, 0.8f, 0.8f, 1.0f}; // colour to use when there is no texture
     uint32_t diffuseTexture = kNoTexture;        // index into Model::textures
     float textureTint[4] = {1, 1, 1, 1};         // multiply the texture colour by this
     bool doubleSided = false;                    // draw without back-face culling
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    float alphaCutoff = 0.5f;
+    // FBX does not say how a texture's alpha is meant. While this is set, LoadTextures switches an
+    // Opaque material to Mask if a visible part of its texture, but not all of it, is transparent.
+    bool detectAlpha = false;
 };
 
 // A part of the file that was skipped or repaired. Loading still succeeds.
 struct Warning {
-    std::string source; // mesh name or texture path; empty when it concerns the whole file
+    std::string source; // mesh or material name, or texture path; empty when it concerns the whole file
     std::string message;
     size_t count = 0; // how many times it happened
 };
@@ -74,6 +86,7 @@ struct ModelOptions {
     double unitsPerMeter = 1.0; // size of the output: 100 gives centimetres
     bool dropDegenerate = true; // leave out zero-area triangles
     bool loadTextures = true;   // false: fill Model::textures but leave the images empty
+    bool detectAlpha = true;    // FBX: cut holes where a colour texture is transparent, see Material::detectAlpha
     std::vector<std::filesystem::path> textureDirs; // extra folders to look for texture files in
 };
 

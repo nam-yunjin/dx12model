@@ -16,6 +16,7 @@ struct Image {
     };
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t width = 0, height = 0;
+    float transparency = 0; // share of the texels with alpha below one half; an estimate for BC7
     std::vector<Level> levels;
     std::vector<uint8_t> pixels;
 

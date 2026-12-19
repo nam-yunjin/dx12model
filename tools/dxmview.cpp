@@ -21,24 +21,27 @@ constexpr UINT kWidth = 1280, kHeight = 720, kFrames = 2;
 constexpr DXGI_FORMAT kColor = DXGI_FORMAT_R8G8B8A8_UNORM, kDepth = DXGI_FORMAT_D32_FLOAT;
 
 const char kShader[] = R"(
-cbuffer Constants : register(b0) { row_major float4x4 viewProj; float4 color; float4 lightMode; }; // color.a: 1 = textured, color.rgb is then the tint
+// color: diffuse, or the tint of the texture. alpha.x: 1 = textured, alpha.y: cutoff or -1, alpha.z: 1 = blended
+cbuffer Constants : register(b0) { row_major float4x4 viewProj; float4 color; float4 lightMode; float4 alpha; };
 Texture2D diffuseMap : register(t0);
 SamplerState wrap : register(s0);
 struct VSIn { float3 pos : POSITION; float3 normal : NORMAL; float4 tangent : TANGENT; float2 uv : TEXCOORD; };
 struct VSOut { float4 pos : SV_POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD; };
 VSOut VS(VSIn i) { VSOut o; o.pos = mul(float4(i.pos, 1), viewProj); o.normal = i.normal; o.uv = i.uv; return o; }
 float4 PS(VSOut i, bool front : SV_IsFrontFace) : SV_TARGET {
+    float4 base = color * lerp(1, diffuseMap.Sample(wrap, i.uv), alpha.x);
+    if (alpha.y >= 0) clip(base.a - alpha.y);
     float3 n = normalize(front ? i.normal : -i.normal);
     if (lightMode.w > 0) return float4(n * 0.5 + 0.5, 1);
     float3 light = lerp(float3(0.22, 0.22, 0.26), float3(0.42, 0.45, 0.52), n.y * 0.5 + 0.5) + 0.65 * saturate(dot(n, lightMode.xyz));
-    float3 base = color.rgb * lerp(1, diffuseMap.Sample(wrap, i.uv).rgb, color.a);
-    return float4(pow(saturate(base * light), 1 / 2.2), 1);
+    return float4(pow(saturate(base.rgb * light), 1 / 2.2), lerp(1, base.a, alpha.z));
 })";
 
 struct Constants {
     XMFLOAT4X4 viewProj;
     XMFLOAT4 color;
     XMFLOAT4 lightMode;
+    XMFLOAT4 alpha;
 };
 
 void Check(HRESULT hr, const char* what)
@@ -86,7 +89,7 @@ struct Renderer {
     ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, srvHeap;
     ComPtr<ID3D12Resource> color, depth;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso, psoDoubleSided;
+    ComPtr<ID3D12PipelineState> pso[2][2]; // [blended][double-sided]
 
     void Init(bool debug)
     {
@@ -195,9 +198,21 @@ struct Renderer {
         d.RTVFormats[0] = kColor;
         d.DSVFormat = kDepth;
         d.SampleDesc.Count = 1;
-        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso)), "CreateGraphicsPipelineState");
-        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&psoDoubleSided)), "CreateGraphicsPipelineState");
+        for (int blended = 0; blended < 2; ++blended) {
+            if (blended) {
+                D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
+                b.BlendEnable = TRUE;
+                b.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+                b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                b.SrcBlendAlpha = D3D12_BLEND_ONE;
+                b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO; // or a pane would hide the one behind it
+            }
+            for (int doubleSided = 0; doubleSided < 2; ++doubleSided) {
+                d.RasterizerState.CullMode = doubleSided ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+                Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso[blended][doubleSided])), "CreateGraphicsPipelineState");
+            }
+        }
     }
 
     void CreateTextureViews(const dxm::dx12::GpuModel& gpu)
@@ -264,7 +279,8 @@ struct Renderer {
         const float distance = radius / std::sin(XMConvertToRadians(20)) / cam.zoom;
         const XMVECTOR dir = XMVector3TransformNormal(XMVectorSet(0, 0, -1, 0), XMMatrixRotationRollPitchYaw(XMConvertToRadians(cam.pitch), XMConvertToRadians(cam.yaw), 0));
         const float nearZ = std::max(distance - radius * 1.1f, distance * 0.01f);
-        const XMMATRIX vp = XMMatrixLookAtLH(center + dir * distance, center, XMVectorSet(0, 1, 0, 0)) *
+        const XMVECTOR eye = center + dir * distance;
+        const XMMATRIX vp = XMMatrixLookAtLH(eye, center, XMVectorSet(0, 1, 0, 0)) *
                             XMMatrixPerspectiveFovLH(XMConvertToRadians(40), float(kWidth) / kHeight, nearZ, distance + radius * 1.1f);
 
         const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart(), dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -284,20 +300,38 @@ struct Renderer {
         Constants c;
         XMStoreFloat4x4(&c.viewProj, vp);
         XMStoreFloat4(&c.lightMode, XMVectorSetW(XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0)), normals ? 1.0f : 0.0f));
-        for (const dxm::dx12::GpuMesh& mesh : gpu.meshes) {
-            dxm::dx12::Bind(list.Get(), mesh);
-            for (const dxm::SubMesh& s : mesh.subMeshes) {
-                const dxm::Material& material = model.materials[s.material];
-                const bool textured = material.diffuseTexture != dxm::kNoTexture && gpu.textures[material.diffuseTexture];
-                c.color = XMFLOAT4(textured ? material.textureTint : material.diffuse);
-                c.color.w = textured ? 1.0f : 0.0f;
-                D3D12_GPU_DESCRIPTOR_HANDLE srv = srvHeap->GetGPUDescriptorHandleForHeapStart();
-                if (textured) srv.ptr += UINT64(material.diffuseTexture + 1) * srvStep;
-                list->SetGraphicsRootDescriptorTable(1, srv);
-                list->SetPipelineState(material.doubleSided ? psoDoubleSided.Get() : pso.Get());
-                list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
-                dxm::dx12::Draw(list.Get(), s);
+        const auto draw = [&](const dxm::SubMesh& s) {
+            const dxm::Material& material = model.materials[s.material];
+            const bool textured = material.diffuseTexture != dxm::kNoTexture && gpu.textures[material.diffuseTexture];
+            const bool blended = material.alphaMode == dxm::AlphaMode::Blend;
+            c.color = XMFLOAT4(textured ? material.textureTint : material.diffuse);
+            c.alpha = {textured ? 1.0f : 0.0f, material.alphaMode == dxm::AlphaMode::Mask ? material.alphaCutoff : -1.0f, blended ? 1.0f : 0.0f, 0};
+            D3D12_GPU_DESCRIPTOR_HANDLE srv = srvHeap->GetGPUDescriptorHandleForHeapStart();
+            if (textured) srv.ptr += UINT64(material.diffuseTexture + 1) * srvStep;
+            list->SetGraphicsRootDescriptorTable(1, srv);
+            list->SetPipelineState(pso[blended][material.doubleSided].Get());
+            list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
+            dxm::dx12::Draw(list.Get(), s);
+        };
+        // Opaque and Mask first, in any order. Blend goes last and from far to near; sorting whole meshes is
+        // as fine as this viewer gets.
+        std::vector<std::pair<float, size_t>> blended;
+        for (size_t i = 0; i < gpu.meshes.size(); ++i) {
+            dxm::dx12::Bind(list.Get(), gpu.meshes[i]);
+            bool later = false;
+            for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes) {
+                if (model.materials[s.material].alphaMode == dxm::AlphaMode::Blend) later = true;
+                else draw(s);
             }
+            const dxm::Mesh& m = model.meshes[i];
+            const XMVECTOR middle = (XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMin)) + XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMax))) * 0.5f;
+            if (later) blended.push_back({XMVectorGetX(XMVector3LengthSq(middle - eye)), i});
+        }
+        std::sort(blended.begin(), blended.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [distanceSq, i] : blended) {
+            dxm::dx12::Bind(list.Get(), gpu.meshes[i]);
+            for (const dxm::SubMesh& s : gpu.meshes[i].subMeshes)
+                if (model.materials[s.material].alphaMode == dxm::AlphaMode::Blend) draw(s);
         }
         Barrier(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }

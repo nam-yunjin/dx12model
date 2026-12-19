@@ -185,6 +185,87 @@ bool DecodeWic(const void* data, size_t size, Image& out, std::string& error)
     return true;
 }
 
+uint64_t Read64(const uint8_t* p)
+{
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+// The next three count the texels of a 4x4 block whose alpha is below one half.
+uint32_t Bc1Holes(const uint8_t* b)
+{
+    if ((b[0] | b[1] << 8) > (b[2] | b[3] << 8)) return 0; // four-colour block
+    uint32_t n = 0;
+    for (uint32_t bits = Read32(b + 4), i = 0; i < 16; ++i, bits >>= 2) n += (bits & 3) == 3;
+    return n;
+}
+
+uint32_t Bc2Holes(const uint8_t* b)
+{
+    uint32_t n = 0;
+    for (uint64_t bits = Read64(b), i = 0; i < 16; ++i, bits >>= 4) n += (bits & 15) < 8;
+    return n;
+}
+
+uint32_t Bc3Holes(const uint8_t* b)
+{
+    const uint32_t a0 = b[0], a1 = b[1];
+    uint32_t n = 0;
+    for (uint64_t bits = Read64(b) >> 16, i = 0; i < 16; ++i, bits >>= 3) {
+        const uint32_t k = uint32_t(bits & 7);
+        uint32_t alpha = k == 0 ? a0 : a1;
+        if (k > 1 && a0 > a1) alpha = ((8 - k) * a0 + (k - 1) * a1) / 7;
+        else if (k > 1) alpha = k == 6 ? 0 : k == 7 ? 255 : ((6 - k) * a0 + (k - 1) * a1) / 5;
+        n += alpha < 128;
+    }
+    return n;
+}
+
+// An estimate from the alpha end points alone, which is enough to tell a cut-out from compression noise:
+// each end point below one half counts as its share of the block.
+uint32_t Bc7Holes(const uint8_t* b)
+{
+    const uint64_t lo = Read64(b), hi = Read64(b + 8);
+    const auto low = [&](uint32_t topBit) { return uint32_t(~(topBit >= 64 ? hi >> (topBit - 64) : lo >> topBit) & 1); };
+    uint32_t mode = 0;
+    while (mode < 8 && !(b[0] >> mode & 1)) ++mode;
+    switch (mode) {
+    case 4: { // 5-bit colours from bit 8, 6-bit alphas from bit 38; a rotation swaps alpha with one colour channel
+        const uint32_t rotation = uint32_t(lo >> 5 & 3), at = 8 + (rotation - 1) * 10;
+        return 8 * (rotation ? low(at + 4) + low(at + 9) : low(43) + low(49));
+    }
+    case 5: { // 7-bit colours from bit 8, 8-bit alphas from bit 50
+        const uint32_t rotation = uint32_t(lo >> 6 & 3), at = 8 + (rotation - 1) * 14;
+        return 8 * (rotation ? low(at + 6) + low(at + 13) : low(57) + low(65));
+    }
+    case 6: return 8 * (low(55) + low(62));                       // two 7-bit alphas from bit 49
+    case 7: return 4 * (low(78) + low(83) + low(88) + low(93));   // four 5-bit alphas from bit 74
+    case 8: return 16;                                            // invalid block, decoded as transparent black
+    default: return 0;                                            // modes 0 to 3 have no alpha
+    }
+}
+
+float Transparency(const Image& image)
+{
+    const DXGI_FORMAT f = image.format;
+    const bool bc1 = f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC1_UNORM_SRGB, bc2 = f >= DXGI_FORMAT_BC2_TYPELESS && f <= DXGI_FORMAT_BC2_UNORM_SRGB;
+    const bool bc3 = f >= DXGI_FORMAT_BC3_TYPELESS && f <= DXGI_FORMAT_BC3_UNORM_SRGB, bc7 = f >= DXGI_FORMAT_BC7_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB;
+    const bool plain = Is32Bit(f) && f != DXGI_FORMAT_B8G8R8X8_UNORM && f != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    if (image.levels.empty() || !(bc1 || bc2 || bc3 || bc7 || plain)) return 0;
+    const Image::Level& top = image.levels[0];
+    const uint8_t* p = image.pixels.data() + top.offset;
+    const uint8_t* const end = p + size_t(top.rowBytes) * top.rows;
+    const size_t texels = size_t(end - p) / (plain ? 4 : bc1 ? 8 : 16) * (plain ? 1 : 16);
+    size_t holes = 0;
+    if (plain) {
+        for (; p < end; p += 4) holes += p[3] < 128;
+    } else {
+        for (; p < end; p += bc1 ? 8 : 16) holes += bc1 ? Bc1Holes(p) : bc2 ? Bc2Holes(p) : bc3 ? Bc3Holes(p) : Bc7Holes(p);
+    }
+    return texels ? float(double(holes) / double(texels)) : 0;
+}
+
 struct SrgbTables {
     float toLinear[256];
     uint8_t toSrgb[4097];
@@ -247,6 +328,7 @@ bool DecodeImage(const void* data, size_t size, Image& out, std::string& error)
         image.format = DXGI_FORMAT_R8G8B8A8_UNORM;
         BuildMips(image);
     }
+    image.transparency = Transparency(image);
     out = std::move(image);
     return true;
 }

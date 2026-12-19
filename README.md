@@ -33,12 +33,13 @@ Output is left-handed, Y up, clockwise front faces, top-left UV origin, in metre
 | 3 | D3D12 upload and viewer | Done |
 | 4 | Base colour textures: embedded or external; DDS, TGA, PNG, JPEG, BMP; sRGB mip chain | Done |
 | 5 | GLB (binary glTF 2.0) through the same `dxm::Load` | Done |
-| 6 | Load models in the game; `.dxmesh` cooked format and hot reload | |
-| 7 | Meshlets and GPU culling | |
-| 8 | Skin, animation | |
-| 9 | Benchmark against FBX SDK, Assimp and ufbx | |
+| 6 | Transparency: cut-out (leaves, fences) and blended (glass) materials | Done |
+| 7 | Load models in the game; `.dxmesh` cooked format and hot reload | |
+| 8 | Meshlets and GPU culling | |
+| 9 | Skin, animation | |
+| 10 | Benchmark against FBX SDK, Assimp and ufbx | |
 
-Not supported yet: normal and other texture maps, transparency, vertex colours, animation. Skinned GLB meshes are loaded
+Not supported yet: normal and other texture maps, vertex colours, animation. Skinned GLB meshes are loaded
 in their rest pose. A part that cannot be read is left out and reported in `Model::warnings`.
 
 - FBX: binary 7.x only, no ASCII.
@@ -50,6 +51,20 @@ Add `include` to the include path and link `build\dx12model.lib` with `d3d12.lib
 the last two are part of Windows and decode PNG and JPEG. Without D3D12, `dx12model/model.h` alone gives the meshes.
 Textures are looked up at the stored path, next to the model, then in `ModelOptions::textureDirs`, also as a converted
 `.dds`. A texture that cannot be loaded becomes a warning and the material colour is used.
+
+## Transparency
+
+`Material::alphaMode` says how to draw a material; alpha is `diffuse[3]`, or `textureTint[3]` times the texture's alpha.
+
+| Mode | Draw it | Comes from |
+|---|---|---|
+| `Opaque` | as usual, ignoring alpha | |
+| `Mask` | as usual, but `clip(alpha - material.alphaCutoff)` in the pixel shader | GLB `MASK`; FBX colour texture with transparent texels |
+| `Blend` | after everything else, far to near, alpha blending on, depth write off | GLB `BLEND`; FBX material opacity below 1 |
+
+FBX does not say how a texture's alpha is meant, so a material becomes `Mask` when between 0.5% and 98% of its colour
+texture is transparent. Set `ModelOptions::detectAlpha = false` to turn that off, or change `alphaMode` after loading.
+`tools/dxmview.cpp` draws all three modes.
 
 ## Build and verify
 
@@ -69,5 +84,5 @@ build\dxmdump.exe model.fbx            # raw node tree
   then checks every triangle against an independent Python implementation.
 - GLB: `python -I tests\glb_test.py build\dxmdump.exe model.glb` does the same for GLB and loads 800 damaged files.
 - Textures: `python -I tests\texture_test.py build\dxmview.exe` renders known images in every format
-  and compares pixels; it also covers file lookup and damaged files.
+  and compares pixels; it also covers file lookup, damaged files and transparency.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.
