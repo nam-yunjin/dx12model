@@ -1,6 +1,7 @@
 #include "mesh_builder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace dxm::detail {
@@ -102,8 +103,13 @@ void Decompose(const Affine& m, float* translation, float* rotation, float* scal
 void TriangleList::Add(Corner a, Corner b, Corner c, uint32_t slot, bool swapWinding, bool dropDegenerate)
 {
     if (swapWinding) std::swap(b, c);
-    V3 fn = Cross(points[b.point] - points[a.point], points[c.point] - points[a.point]);
-    if (!Normalize(fn)) {
+    const V3 pa = points[a.point], e1 = points[b.point] - pa, e2 = points[c.point] - pa;
+    V3 fn = Cross(e1, e2);
+    // Zero area, as far as the numbers can tell: thinner than a billionth of its length. Asking for exactly
+    // zero does not work, because far from the origin three points on a line stop being exactly on it. Measured
+    // against the edges, the answer is the same wherever the mesh is and however large.
+    const double limit = 1e-9 * std::sqrt(Dot(e1, e1) * Dot(e2, e2));
+    if (!(std::sqrt(Dot(fn, fn)) > limit) || !Normalize(fn)) {
         ++degenerate;
         if (dropDegenerate) return;
         fn = {0, 1, 0};

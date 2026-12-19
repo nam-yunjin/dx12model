@@ -266,6 +266,14 @@ def synthetic(exe, tmp):
     assert close(area_vector(t), [0, 2, 0], 1e-6), "a floor in a Z-up file must face +Y"
     tris = run(geo(QUADS, [[0, 1, 2, 3], [0, 1, 99], [1, 4, 5, 2], [0, 0, 1]]))
     assert len(tris) == 4
+    # Three points on a line, far from the origin and turned: after the transform they are no longer exactly on
+    # a line, and the triangle still has to be recognised as having no area. Fixed in place or as a movable part.
+    line = [[0.0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0.3, 0.1, 0.7], [0.6, 0.2, 1.4], [1.5, 0.5, 3.5]]
+    far = [P("Lcl Translation", 123456.7, -98765.4, 55555.5), P("Lcl Rotation", 33.0, 17.0, 5.0), P("Lcl Scaling", 0.37, 0.37, 0.37)]
+    write_fbx(path, scene(geo(line, [[0, 1, 2, 3], [4, 5, 6]]), model_props=far))
+    for opts in ((), ("--nodes",)):
+        m = convert(exe, path, *opts)
+        assert len(m) == 1 and len(m[0][1]) == 2, f"a triangle without area was kept {opts}: {len(m[0][1])} triangles"
     print("synthetic cases: ok")
 
 
