@@ -90,6 +90,8 @@ struct View {
     float speed = 1;
     int only = -1; // the one mesh to draw, or -1 for all
     bool reload = false, pick = false; // asked for: read the file again, choose another
+    bool save = false;                 // asked for: write the collision options next to the model
+    int saved = 0;                     // those options: 0 as the file has them (or never touched), 1 changed since, 2 could not be written, 3 could not be read
     bool rebuild = false;              // asked for: work the collision out again, its options changed
 };
 
@@ -135,7 +137,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-dxm::CollisionOptions g_collide; // --skip, --road, and what the panel changes
+dxm::CollisionOptions g_collide; // --skip, --road, what the panel changes, what the file next to the model says
+
+// map.fbx keeps its collision options in map.collision, beside it
+std::wstring CollisionFile(const std::wstring& model)
+{
+    const size_t slash = model.find_last_of(L"\\/"), dot = model.find_last_of(L'.');
+    return (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash) ? model.substr(0, dot) : model) + L".collision";
+}
 
 struct Box {
     XMVECTOR lo = XMVectorReplicate(FLT_MAX), hi = XMVectorReplicate(-FLT_MAX);
@@ -799,6 +808,7 @@ struct Scene {
     dxm::CollisionMesh collision;
     Solid solid;
     double collisionMs = 0;
+    bool hasOptions = false; // a .collision file is beside the model
     size_t turnedAway = 0, ground = 0, skipped = 0, roads = 0, boxes = 0; // triangles out of range; ground triangles; meshes left out by name, driven on, marking a box
 };
 
@@ -816,6 +826,7 @@ void BuildSolid(Renderer& r, Scene& s)
     s.collisionMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
     s.ground = size_t(std::count(s.collision.ground.begin(), s.collision.ground.end(), uint8_t(1)));
     s.skipped = s.roads = s.boxes = 0;
+    s.hasOptions = GetFileAttributesW(CollisionFile(s.path).c_str()) != INVALID_FILE_ATTRIBUTES;
     for (const dxm::Mesh& m : s.still.meshes) {
         if (dxm::IsCollisionBounds(m, g_collide)) ++s.boxes;
         else if (Named(m, g_collide.skip)) ++s.skipped;
@@ -1034,6 +1045,11 @@ HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s,
     } else {
         ui.Label(L"Pick a mesh below to call it the road", MiniUI::kDim);
     }
+    ui.Columns(1);
+    if (ui.Button(L"Save these  (Ctrl+S)", false)) view.save = true;
+    const std::wstring file = FileName(CollisionFile(s.path));
+    ui.Label(view.saved == 3 ? L"Could not read " + file + L": the defaults" : view.saved == 2 ? L"Could not write " + file : view.saved == 1 ? L"Changed since " + file + L" was written" : s.hasOptions ? L"As " + file + L" says" : L"Goes to " + file + L", beside the model",
+             view.saved ? MiniUI::kText : MiniUI::kDim);
 
     ui.Heading(L"Animation");
     Playback& play = *s.play;
@@ -1145,6 +1161,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == 'A') view.axes = !view.axes;
         else if (wp == 'B') view.bones = !view.bones;
         else if (wp == 'W') view.wire = !view.wire;
+        else if (wp == 'S' && GetKeyState(VK_CONTROL) < 0) view.save = true;
         else if (wp == 'C') view.collision = !view.collision;
         else if (wp >= '1' && wp <= '4') view.mode = int(wp - '1');
         return 0;
@@ -1259,18 +1276,29 @@ void RunWindow(Renderer& r, std::unique_ptr<Scene> scene, const dxm::ModelOption
             g_shell.dropped.clear();
             g_shell.view.reload = false;
             error.clear();
+            const dxm::CollisionOptions before = g_collide;
+            const bool other = path != scene->path;
+            // another map: its own options, or the defaults
+            const bool unread = other && !dxm::LoadCollisionOptions(CollisionFile(path), g_collide) && GetFileAttributesW(CollisionFile(path).c_str()) != INVALID_FILE_ATTRIBUTES;
             if (auto next = Open(r, path.c_str(), options, false, 0, error)) {
+                if (other) g_shell.view.saved = unread ? 3 : 0;
                 scene = std::move(next);
                 seconds = 0;
                 g_shell.view.only = -1;
                 SetWindowTextW(g_shell.main, title().c_str());
             } else {
+                g_collide = before;
                 error = "Cannot show " + Narrow(FileName(path)) + ": " + error;
             }
         }
         if (g_shell.view.rebuild) {
             g_shell.view.rebuild = false;
+            g_shell.view.saved = 1;
             BuildSolid(r, *scene); // the frame before this one is done with the old buffer: each is waited for
+        }
+        if (g_shell.view.save) {
+            g_shell.view.save = false;
+            g_shell.view.saved = dxm::SaveCollisionOptions(CollisionFile(scene->path), g_collide) ? 0 : 2;
         }
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::chrono::duration<float>(now - last).count();
@@ -1299,6 +1327,7 @@ int wmain(int argc, wchar_t** argv)
     dxm::ModelOptions options;
     View& view = g_shell.view;
     bool debug = false, cpuSkin = false, usage = false;
+    bool asked = false, saveOptions = false; // collision options given here win over the file beside the model; write that file
     float time = 0;
     options.keepNodes = true; // so that animated parts can move; a still model looks the same either way
     options.keepSkin = true;  // and meshes with a skeleton can bend
@@ -1312,11 +1341,12 @@ int wmain(int argc, wchar_t** argv)
         else if (is(L"--axes")) view.axes = true;
         else if (is(L"--bones")) view.bones = true;
         else if (is(L"--collision")) view.collision = true;
-        else if (is(L"--skip") && i + 1 < argc) g_collide.skip.push_back(Narrow(argv[++i]));
-        else if (is(L"--road") && i + 1 < argc) g_collide.road.push_back(Narrow(argv[++i]));
-        else if (is(L"--road-margin") && i + 1 < argc) g_collide.roadMargin = float(_wtof(argv[++i]));
-        else if (is(L"--road-above") && i + 1 < argc) g_collide.roadAbove = float(_wtof(argv[++i]));
-        else if (is(L"--road-cell") && i + 1 < argc) g_collide.roadCell = float(_wtof(argv[++i]));
+        else if (is(L"--save-collision")) saveOptions = true;
+        else if (is(L"--skip") && i + 1 < argc) g_collide.skip.push_back(Narrow(argv[++i])), asked = true;
+        else if (is(L"--road") && i + 1 < argc) g_collide.road.push_back(Narrow(argv[++i])), asked = true;
+        else if (is(L"--road-margin") && i + 1 < argc) g_collide.roadMargin = float(_wtof(argv[++i])), asked = true;
+        else if (is(L"--road-above") && i + 1 < argc) g_collide.roadAbove = float(_wtof(argv[++i])), asked = true;
+        else if (is(L"--road-cell") && i + 1 < argc) g_collide.roadCell = float(_wtof(argv[++i])), asked = true;
         else if (is(L"--debug")) debug = true;
         else if (is(L"--cpu-skin")) cpuSkin = true;
         else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
@@ -1332,7 +1362,7 @@ int wmain(int argc, wchar_t** argv)
     if (usage) {
         std::fputs("usage: dxmview [file.fbx|file.glb] [--textures DIR] [--time SECONDS] [--yaw DEG] [--pitch DEG] [--zoom F]\n"
                    "               [--normals | --uv | --no-texture] [--wire] [--grid] [--axes] [--bones] [--only MESH]\n"
-                   "               [--collision] [--skip NAME]... [--road NAME]... [--road-margin M] [--road-above M] [--road-cell M]\n"
+                   "               [--collision] [--skip NAME]... [--road NAME]... [--road-margin M] [--road-above M] [--road-cell M] [--save-collision]\n"
                    "               [--shot out.bmp] [--panel-shot out.png] [--cpu-skin] [--debug]\n"
                    "without a file, a dialog asks for one\n"
                    "in the window: drag to turn, wheel to zoom, drop a file or press O to show another, F5 to read it again,\n"
@@ -1343,6 +1373,24 @@ int wmain(int argc, wchar_t** argv)
     // Started with a double click: ask which file.
     const std::wstring first = argc < 2 ? PickFile(nullptr) : argv[1];
     if (first.empty()) return 0;
+
+    // What was chosen for this map last time. Options given on the command line take its place.
+    if (!asked) {
+        dxm::CollisionOptions fromFile;
+        const dxm::Result read = dxm::LoadCollisionOptions(CollisionFile(first), fromFile);
+        if (read) g_collide = fromFile;
+        else if (GetFileAttributesW(CollisionFile(first).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::fprintf(stderr, "%ls: %s\n", FileName(CollisionFile(first)).c_str(), read.error.c_str());
+            view.saved = 3; // said in the panel as well: a window started with a double click has no console
+        }
+    }
+    if (saveOptions) {
+        const dxm::Result written = dxm::SaveCollisionOptions(CollisionFile(first), g_collide);
+        if (!written) {
+            std::fprintf(stderr, "%ls: %s\n", CollisionFile(first).c_str(), written.error.c_str());
+            return 1;
+        }
+    }
 
     Renderer r;
     r.Init(debug);

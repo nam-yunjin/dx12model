@@ -39,6 +39,24 @@ struct CollisionOptions {
     float groundSlope = 0.7f;
 };
 
+// The options as a few lines of text, to keep in a file next to the model: what is chosen while looking
+// at a map in dxmview is then what a game bakes. One setting to a line, the name of a member and its
+// value, `road` and `skip` once for every name; a line that starts with # is a comment.
+//
+//     dx12model collision 1
+//     road Road
+//     skip Checkpoints
+//     roadMargin 5
+//
+// Reading starts from the defaults, so a file only has to say what differs. A line that cannot be
+// understood is an error that names the line, and `out` is then the defaults.
+std::string WriteCollisionOptions(const CollisionOptions& options);
+Result ReadCollisionOptions(const char* text, size_t size, CollisionOptions& out);
+Result SaveCollisionOptions(const std::wstring& path, const CollisionOptions& options);
+Result SaveCollisionOptions(const std::string& utf8Path, const CollisionOptions& options);
+Result LoadCollisionOptions(const std::wstring& path, CollisionOptions& out);
+Result LoadCollisionOptions(const std::string& utf8Path, CollisionOptions& out);
+
 struct CollisionMesh {
     // A box around a run of triangles. With count == 0 it has two children, at first and first + 1.
     struct Node {

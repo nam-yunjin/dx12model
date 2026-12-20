@@ -6,6 +6,10 @@
 #include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <string>
+
+#define NOMINMAX
+#include <windows.h>
 
 static int g_failed = 0;
 
@@ -188,6 +192,53 @@ static void Filters()
 }
 
 // The slow way: every triangle, the same rule for which is nearest.
+static bool Same(const dxm::CollisionOptions& a, const dxm::CollisionOptions& b)
+{
+    return a.skip == b.skip && a.road == b.road && a.bounds == b.bounds && a.groundSlope == b.groundSlope && a.roadMargin == b.roadMargin &&
+           a.roadAbove == b.roadAbove && a.roadBelow == b.roadBelow && a.roadCell == b.roadCell;
+}
+
+// The options as text: what is written is read back the same, and what cannot be understood is refused.
+static void AsText(const wchar_t* folder)
+{
+    const auto read = [](const std::string& text, dxm::CollisionOptions& out) { return dxm::ReadCollisionOptions(text.data(), text.size(), out); };
+    dxm::CollisionOptions chosen, back;
+    chosen.road = {"Road", "Bridge deck"};                                          // a name with a space in it
+    chosen.skip = {"Checkpoints", "\xED\x95\x98\xEB\x8A\x98", "Quad"};        // and one that is not ASCII
+    chosen.bounds = "Range";
+    chosen.groundSlope = 0.55f;
+    chosen.roadMargin = 7.6f; // not exact in binary: the text has to bring back the very same float
+    chosen.roadAbove = 12.25f;
+    chosen.roadBelow = 0;
+    chosen.roadCell = 48.5f;
+    const std::string text = dxm::WriteCollisionOptions(chosen);
+    Check(bool(read(text, back)) && Same(chosen, back), "options written as text are read back the same");
+    Check(bool(read(dxm::WriteCollisionOptions(dxm::CollisionOptions()), back)) && Same(back, dxm::CollisionOptions()), "so are the defaults");
+
+    Check(bool(read("dx12model collision 1\n", back)) && Same(back, dxm::CollisionOptions()), "a file that says nothing gives the defaults");
+    Check(bool(read("\xEF\xBB\xBF# by hand\r\n\r\ndx12model collision 1\r\n  road   Road  \r\n\troadMargin\t3\r\n# done", back)) && back.road.size() == 1 &&
+              back.road[0] == "Road" && back.roadMargin == 3 && back.roadAbove == 4,
+          "written by hand: a byte order mark, CRLF, comments, blank lines, spaces around, no last line break");
+    Check(bool(read("dx12model collision 1\nbounds\n", back)) && back.bounds.empty(), "bounds with no name: no mesh marks a box");
+
+    back.roadMargin = 99;
+    dxm::Result r = read("dx12model collision 1\nroad Road\nraodMargin 3\n", back);
+    Check(!r && r.error.find("line 3") != std::string::npos && Same(back, dxm::CollisionOptions()), "a setting that does not exist is refused, with its line, and nothing is kept");
+    Check(!read("dx12model collision 1\nroadMargin wide\n", back) && !read("dx12model collision 1\nroadMargin 3m\n", back) &&
+              !read("dx12model collision 1\nroadMargin\n", back) && !read("dx12model collision 1\nroadMargin inf\n", back),
+          "so is a number that is not one");
+    Check(!read("dx12model collision 1\nroad\n", back), "and a road without a name");
+    Check(!read("", back) && !read("# nothing\n", back) && !read("road Road\n", back) && !read("dx12model collision 2\n", back), "a file of another kind, or a later version, is refused");
+    const std::string zeros(64, '\0');
+    Check(!read(zeros, back) && !read(text + std::string("\0\xFF\n", 3), back), "and so are bytes that are no text");
+
+    const std::wstring path = std::wstring(folder) + L"\\collide_test_\uD55C\uAE00.collision"; // not an ASCII name
+    Check(bool(dxm::SaveCollisionOptions(path, chosen)) && bool(dxm::LoadCollisionOptions(path, back)) && Same(chosen, back), "saved to a file and loaded again");
+    _wremove(path.c_str());
+    Check(!dxm::LoadCollisionOptions(path, back) && Same(back, dxm::CollisionOptions()), "a file that is not there: an error, and the defaults");
+    Check(!dxm::SaveCollisionOptions(std::wstring(folder) + L"\\no such folder\\x.collision", chosen), "nowhere to write: an error");
+}
+
 static bool Slow(const dxm::CollisionMesh& mesh, const float* centre, float radius, float& depth, size_t& touching)
 {
     // through a single-triangle mesh, so that the triangle test itself is the library's
@@ -277,6 +328,13 @@ int wmain(int argc, wchar_t** argv)
     std::setlocale(LC_ALL, ""); // or %ls prints nothing for a path that is not ASCII
     ByHand();
     Filters();
+    {
+        wchar_t temp[MAX_PATH] = L".";
+        GetTempPathW(MAX_PATH, temp);
+        std::wstring folder = temp;
+        while (!folder.empty() && (folder.back() == L'\\' || folder.back() == L'/')) folder.pop_back();
+        AsText(folder.c_str());
+    }
     for (int i = 1; i < argc; ++i)
         if (!AgainstSlow(argv[i])) ++g_failed;
     if (g_failed) return std::printf("%d failed\n", g_failed), 1;

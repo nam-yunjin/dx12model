@@ -1,7 +1,10 @@
 #include "dx12model/collide.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <unordered_map>
 
 namespace dxm {
@@ -221,6 +224,128 @@ bool MatchesName(const std::string& meshName, const std::string& given)
     if (meshName.size() == given.size()) return true;
     const unsigned char next = static_cast<unsigned char>(meshName[given.size()]);
     return !((next | 32) >= 'a' && (next | 32) <= 'z') && next < 128; // a byte of a letter outside ASCII is a letter too
+}
+
+namespace {
+const char kOptionsHeader[] = "dx12model collision 1";
+
+struct Number {
+    const char* name;
+    float CollisionOptions::* member;
+};
+const Number kNumbers[] = {
+    {"groundSlope", &CollisionOptions::groundSlope}, {"roadMargin", &CollisionOptions::roadMargin}, {"roadAbove", &CollisionOptions::roadAbove},
+    {"roadBelow", &CollisionOptions::roadBelow},     {"roadCell", &CollisionOptions::roadCell},
+};
+
+std::string Trimmed(const char* first, const char* last)
+{
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r'; };
+    while (first < last && space(*first)) ++first;
+    while (last > first && space(last[-1])) --last;
+    return std::string(first, last);
+}
+}
+
+std::string WriteCollisionOptions(const CollisionOptions& options)
+{
+    std::string text = std::string(kOptionsHeader) + "\n";
+    const auto line = [&](const char* name, const std::string& value) { text += std::string(name) + " " + value + "\n"; };
+    for (const std::string& name : options.road) line("road", name);
+    for (const std::string& name : options.skip) line("skip", name);
+    line("bounds", options.bounds);
+    for (const Number& number : kNumbers) {
+        char digits[32];
+        const auto end = std::to_chars(digits, digits + sizeof digits, options.*number.member); // the shortest that reads back the same, whatever the locale
+        line(number.name, std::string(digits, end.ptr));
+    }
+    return text;
+}
+
+Result ReadCollisionOptions(const char* text, size_t size, CollisionOptions& out)
+{
+    out = CollisionOptions();
+    CollisionOptions read;
+    size_t lineNumber = 0;
+    bool header = false;
+    const auto fail = [&](const std::string& what, size_t offset) {
+        return Result{false, "line " + std::to_string(lineNumber) + ": " + what, offset};
+    };
+    const char* const end = text + size;
+    if (size >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF) text += 3; // what Notepad puts in front
+    for (const char* p = text; p < end;) {
+        const char* stop = std::find(p, end, '\n');
+        const size_t offset = size_t(p - (end - size));
+        const std::string line = Trimmed(p, stop);
+        p = stop < end ? stop + 1 : end;
+        ++lineNumber;
+        if (line.empty() || line[0] == '#') continue;
+        if (!header) {
+            if (line != kOptionsHeader) return fail("not a dx12model collision file: it starts with something other than \"" + std::string(kOptionsHeader) + "\"", offset);
+            header = true;
+            continue;
+        }
+        const size_t gap = line.find_first_of(" \t");
+        const std::string name = line.substr(0, gap), value = gap == std::string::npos ? std::string() : Trimmed(line.data() + gap, line.data() + line.size());
+        if (name == "road" || name == "skip") {
+            if (value.empty()) return fail("\"" + name + "\" without the name of a mesh", offset);
+            (name == "road" ? read.road : read.skip).push_back(value);
+            continue;
+        }
+        if (name == "bounds") {
+            read.bounds = value; // nothing: no mesh marks a box
+            continue;
+        }
+        const auto number = std::find_if(std::begin(kNumbers), std::end(kNumbers), [&](const Number& n) { return name == n.name; });
+        if (number == std::end(kNumbers)) return fail("no setting is called \"" + name + "\"", offset);
+        float parsed = 0;
+        const auto got = std::from_chars(value.data(), value.data() + value.size(), parsed);
+        if (got.ec != std::errc() || got.ptr != value.data() + value.size() || !std::isfinite(parsed)) return fail("\"" + value + "\" is not a number", offset);
+        read.*number->member = parsed;
+    }
+    if (!header) return Result{false, "not a dx12model collision file: it is empty", 0};
+    out = std::move(read);
+    return {};
+}
+
+Result SaveCollisionOptions(const std::wstring& path, const CollisionOptions& options)
+{
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return {false, "cannot write the file", 0};
+    const std::string text = WriteCollisionOptions(options);
+    const bool written = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+    return std::fclose(f) == 0 && written ? Result{} : Result{false, "cannot write the file", 0};
+}
+
+Result LoadCollisionOptions(const std::wstring& path, CollisionOptions& out)
+{
+    out = CollisionOptions();
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return {false, "cannot open the file", 0};
+    std::string text;
+    char block[4096];
+    for (size_t n; (n = std::fread(block, 1, sizeof block, f)) > 0 && text.size() < (1u << 20);) text.append(block, n);
+    std::fclose(f);
+    return ReadCollisionOptions(text.data(), text.size(), out);
+}
+
+Result SaveCollisionOptions(const std::string& utf8Path, const CollisionOptions& options)
+{
+    try {
+        return SaveCollisionOptions(std::filesystem::u8path(utf8Path).native(), options);
+    } catch (const std::exception&) {
+        return {false, "the path is not valid UTF-8", 0};
+    }
+}
+
+Result LoadCollisionOptions(const std::string& utf8Path, CollisionOptions& out)
+{
+    try {
+        return LoadCollisionOptions(std::filesystem::u8path(utf8Path).native(), out);
+    } catch (const std::exception&) {
+        out = CollisionOptions();
+        return {false, "the path is not valid UTF-8", 0};
+    }
 }
 
 bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options)

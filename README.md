@@ -209,7 +209,9 @@ if (dxm::PushOutSphere(walls, centre, radius, pushed, true)) {
 - `CollideSphere` gives the deepest contact alone: its point, normal and depth, and through
   `CollisionMesh::sources` the mesh it belongs to.
 - The distances are in the units of the model, metres unless `ModelOptions::unitsPerMeter` says otherwise.
-- `dxmview map.fbx --road Road`, then C, shows what is kept, and sliders change the range while you look.
+- `dxmview map.fbx`, then C, shows what is kept. Pick the road and what to drive through, move the sliders, and
+  Ctrl+S writes the choice to `map.collision` beside the model: a few lines of text that
+  `dxm::LoadCollisionOptions(L"map.collision", options)` reads in the game, so that it bakes what you looked at.
 
 On a racing map of 47,500 triangles, asking at 200,000 points on the road with a sphere of 1 m, walls only:
 
@@ -285,8 +287,8 @@ drop the file on the window, look; export again and press F5. Started with a dou
 | Warnings | everything in `Model::warnings`: a texture that was not found, weights that were dropped |
 | Meshes | click one to see it alone, with its materials, their transparency mode and textures, and to call it the road or something to drive through |
 
-Keys: Space play and pause, 1 to 4 the view, W wireframe, G grid, A axes, B skeleton, C collision, O open another file, F5 read the file again, Esc close.
-The same switches exist on the command line (`--grid --axes --bones --wire --uv --no-texture --only N --collision --skip NAME --road NAME`) together with
+Keys: Space play and pause, 1 to 4 the view, W wireframe, G grid, A axes, B skeleton, C collision, Ctrl+S save its options, O open another file, F5 read the file again, Esc close.
+The same switches exist on the command line (`--grid --axes --bones --wire --uv --no-texture --only N --collision --skip NAME --road NAME --save-collision`) together with
 `--shot`, and `--panel-shot out.png` saves the panel, so both can be checked without a window. The panel is
 `tools/miniui.h`, some 200 lines on Direct2D and DirectWrite: the viewer has no third-party dependency either.
 
@@ -304,7 +306,7 @@ The same switches exist on the command line (`--grid --axes --bones --wire --uv 
   itself puts every vertex at ten frames (`tests\blender_reference.py` makes that scene). Each model given is also loaded as movable parts
   and has to come out the same.
 - Collision: `tests\collide_test.cpp` checks contacts on a floor and a wall whose answers are plain (face, edge,
-  corner, grazing), the ways of leaving triangles out, and for each model given, 400 spheres against a search of
+  corner, grazing), the ways of leaving triangles out, options written as text and read back, and for each model given, 400 spheres against a search of
   every triangle.
 - C++14: `tests\cpp14_test.cpp` is built as C++14 against the single-file build and loads each model given.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.
