@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include "dx12model/collide.h"
 #include "dx12model/dx12.h"
 #include "miniui.h"
 
@@ -19,6 +20,7 @@
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "shell32.lib")
@@ -84,9 +86,11 @@ constexpr UINT kMaxLineVertices = 1 << 16;
 struct View {
     int mode = 0; // 0 lit, 1 normals, 2 UV squares, 3 without textures
     bool wire = false, grid = false, axes = false, bones = false, playing = true;
+    bool collision = false; // show what stops a car instead of what is drawn
     float speed = 1;
     int only = -1; // the one mesh to draw, or -1 for all
     bool reload = false, pick = false; // asked for: read the file again, choose another
+    bool rebuild = false;              // asked for: work the collision out again, its options changed
 };
 
 struct Constants {
@@ -131,8 +135,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+dxm::CollisionOptions g_collide; // --skip, --road, and what the panel changes
+
 struct Box {
     XMVECTOR lo = XMVectorReplicate(FLT_MAX), hi = XMVectorReplicate(-FLT_MAX);
+};
+
+// What a car runs into, ready to draw: the triangles dxm::BuildCollision kept, coloured by whether they
+// are ground or wall, and the boxes that limited them.
+struct Solid {
+    ComPtr<ID3D12Resource> buffer; // LineVertex, three per triangle
+    UINT vertices = 0;
+    std::vector<Box> ranges;
+    std::vector<uint8_t> open; // per range, a bit for each side (-z, +x, +z, -x) that has no square next to it
+    Box box;             // around the road, or every mesh not named to drive through
+    bool framed = false; // the camera looks at that, not at the whole file
 };
 
 // What the viewer plays: the first animation if there is one, the rest pose otherwise.
@@ -208,6 +225,7 @@ struct Renderer {
     ComPtr<ID3D12PipelineState> pso[2][2][2][2]; // [wireframe][skinned][blended][double-sided]
     ComPtr<ID3D12PipelineState> linePso[2];      // [drawn over everything]
     ComPtr<ID3D12PipelineState> thickPso;        // lines some pixels wide, as triangles, over everything
+    ComPtr<ID3D12PipelineState> solidPso[2];     // the collision triangles: coloured, opaque [wireframe]
     std::vector<LineVertex> thick;
     ComPtr<ID3D12Resource> lines;                // rewritten each frame
     LineVertex* linesMapped = nullptr;
@@ -369,6 +387,33 @@ struct Renderer {
         d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&thickPso)), "CreateGraphicsPipelineState");
         linesMapped = static_cast<LineVertex*>(CreateMapped(sizeof(LineVertex) * kMaxLineVertices, lines));
+        d.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        d.DepthStencilState.DepthEnable = TRUE;
+        d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        for (int wire = 0; wire < 2; ++wire) {
+            d.RasterizerState.FillMode = wire ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
+            Check(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&solidPso[wire])), "CreateGraphicsPipelineState");
+        }
+    }
+
+    // Ground green, walls orange, each lit by its own face so that the shape reads without textures.
+    void CreateSolid(const dxm::CollisionMesh& mesh, Solid& out)
+    {
+        out.buffer.Reset();
+        out.vertices = UINT(mesh.TriangleCount() * 3);
+        if (!out.vertices) return;
+        auto* v = static_cast<LineVertex*>(CreateMapped(sizeof(LineVertex) * out.vertices, out.buffer));
+        const XMVECTOR light = XMVector3Normalize(XMVectorSet(-0.4f, 0.8f, -0.5f, 0));
+        for (size_t t = 0; t < mesh.TriangleCount(); ++t) {
+            const auto corner = [&](int k) { return XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&mesh.triangles[t * 9 + k * 3])); };
+            const XMVECTOR n = XMVector3Normalize(XMVector3Cross(corner(1) - corner(0), corner(2) - corner(0)));
+            const float lit = 0.45f + 0.55f * std::fabs(XMVectorGetX(XMVector3Dot(n, light)));
+            const XMFLOAT4 tint = mesh.ground[t] ? XMFLOAT4{0.30f * lit, 0.72f * lit, 0.38f * lit, 1} : XMFLOAT4{0.98f * lit, 0.55f * lit, 0.22f * lit, 1};
+            for (int k = 0; k < 3; ++k) {
+                XMStoreFloat3(&v[t * 3 + k].position, corner(k));
+                v[t * 3 + k].color = tint;
+            }
+        }
     }
 
     // A buffer the CPU writes every frame. It stays mapped: each frame is drawn and waited for before the next.
@@ -456,9 +501,12 @@ struct Renderer {
     }
 
     // `pose`: 16 floats per node from dxm::Pose. `scene`: the box the camera frames.
-    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, const View& view, const float* pose, const Box& scene)
+    void DrawScene(const dxm::Model& model, const dxm::dx12::GpuModel& gpu, const Camera& cam, const View& view, const float* pose, const Box& scene, const Solid& solid)
     {
-        const XMVECTOR lo = scene.lo, hi = scene.hi;
+        const bool collision = view.collision && solid.vertices;
+        // A map often has a sky far around it. Once that is named as something to drive through, the camera looks at
+        // what is left, and in both views alike: switching between them must not change how large things are.
+        const XMVECTOR lo = solid.framed ? solid.box.lo : scene.lo, hi = solid.framed ? solid.box.hi : scene.hi;
         const auto worldOf = [&](const dxm::Mesh& m) {
             return m.node == dxm::kNoNode ? XMMatrixIdentity() : XMLoadFloat4x4(reinterpret_cast<const XMFLOAT4X4*>(pose + size_t(m.node) * 16));
         };
@@ -515,7 +563,16 @@ struct Renderer {
             skinned = gpu.meshes[i].skinView.SizeInBytes != 0;
             if (skinned) list->SetGraphicsRootShaderResourceView(2, bones->GetGPUVirtualAddress() + bonesOffset[i]);
         };
-        const auto shown = [&](size_t i) { return view.only < 0 || size_t(view.only) == i; };
+        // a box that only says where collision is wanted is not part of the picture
+        const auto shown = [&](size_t i) { return !collision && (view.only < 0 || size_t(view.only) == i) && !dxm::IsCollisionBounds(model.meshes[i], g_collide); };
+        if (collision) {
+            const D3D12_VERTEX_BUFFER_VIEW vbv{solid.buffer->GetGPUVirtualAddress(), UINT(solid.vertices * sizeof(LineVertex)), UINT(sizeof(LineVertex))};
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list->IASetVertexBuffers(0, 1, &vbv);
+            list->SetGraphicsRoot32BitConstants(0, sizeof c / 4, &c, 0);
+            list->SetPipelineState(solidPso[view.wire].Get());
+            list->DrawInstanced(solid.vertices, 1, 0, 0);
+        }
         for (size_t i = 0; i < gpu.meshes.size(); ++i) {
             if (!shown(i)) continue;
             place(i);
@@ -558,6 +615,29 @@ struct Renderer {
                 line(XMVectorSet(cx - half, 0, cz + o, 0), XMVectorSet(cx + half, 0, cz + o, 0), faint);
             }
         }
+        // The range collision is kept in. A few boxes placed by hand are drawn whole, further down. The squares
+        // along a road are many: their lids, and a wall from lid to floor wherever no square is next to one, so
+        // that the whole reads as one slab with a thickness. Hidden behind what is in front, like the grid is.
+        const bool fewRanges = solid.ranges.size() <= 64;
+        if (collision && !fewRanges) {
+            for (size_t i = 0; i < solid.ranges.size(); ++i) {
+                const Box& range = solid.ranges[i];
+                const float x0 = XMVectorGetX(range.lo), x1 = XMVectorGetX(range.hi), z0 = XMVectorGetZ(range.lo), z1 = XMVectorGetZ(range.hi);
+                const float top = XMVectorGetY(range.hi), floor = XMVectorGetY(range.lo);
+                const float corner[4][2] = {{x0, z0}, {x1, z0}, {x1, z1}, {x0, z1}};
+                const XMFLOAT4 lid{1.0f, 0.9f, 0.2f, 0.35f}, wall{1.0f, 0.9f, 0.2f, 1.0f};
+                for (int side = 0; side < 4; ++side) {
+                    const float* a = corner[side];
+                    const float* b = corner[(side + 1) & 3];
+                    const bool open = i < solid.open.size() && (solid.open[i] >> side & 1);
+                    line(XMVectorSet(a[0], top, a[1], 0), XMVectorSet(b[0], top, b[1], 0), open ? wall : lid);
+                    if (!open) continue;
+                    line(XMVectorSet(a[0], floor, a[1], 0), XMVectorSet(b[0], floor, b[1], 0), wall);
+                    line(XMVectorSet(a[0], top, a[1], 0), XMVectorSet(a[0], floor, a[1], 0), wall);
+                    line(XMVectorSet(b[0], top, b[1], 0), XMVectorSet(b[0], floor, b[1], 0), wall);
+                }
+            }
+        }
         const UINT gridCount = count;
         // A line `pixels` wide: a strip of two triangles turned towards the camera. D3D12 draws lines one pixel wide.
         thick.clear();
@@ -579,6 +659,15 @@ struct Renderer {
             wide(XMVectorZero(), XMVectorSet(arm, 0, 0, 0), {0.95f, 0.25f, 0.25f, 1}, 4);
             wide(XMVectorZero(), XMVectorSet(0, arm, 0, 0), {0.30f, 0.85f, 0.30f, 1}, 4);
             wide(XMVectorZero(), XMVectorSet(0, 0, arm, 0), {0.30f, 0.50f, 1.00f, 1}, 4);
+        }
+        if (collision) { // the boxes that say where collision is wanted, as their twelve edges
+            for (const Box& range : solid.ranges) {
+                if (!fewRanges) break;
+                const auto at = [&](int i) { return XMVectorSelect(range.lo, range.hi, XMVectorSelectControl(i & 1, (i >> 1) & 1, (i >> 2) & 1, 0)); };
+                for (int i = 0; i < 8; ++i)
+                    for (int axis = 0; axis < 3; ++axis)
+                        if (!(i & (1 << axis))) wide(at(i), at(i | (1 << axis)), {1.0f, 0.9f, 0.2f, 1}, 2.5f);
+            }
         }
         if (view.bones) {
             // Every joint joined to the one it hangs from. Without a skeleton, the moving parts are shown the same way.
@@ -705,7 +794,78 @@ struct Scene {
     Box box;
     double loadMs = 0;
     size_t vertices = 0, triangles = 0, draws = 0, texturesLoaded = 0, joints = 0;
+    // collision, as dxm::BuildCollision makes it for this file
+    dxm::Model still; // the file once more, with every mesh in its place
+    dxm::CollisionMesh collision;
+    Solid solid;
+    double collisionMs = 0;
+    size_t turnedAway = 0, ground = 0, skipped = 0, roads = 0, boxes = 0; // triangles out of range; ground triangles; meshes left out by name, driven on, marking a box
 };
+
+
+bool Named(const dxm::Mesh& m, const std::vector<std::string>& prefixes)
+{
+    return std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& prefix) { return dxm::MatchesName(m.name, prefix); });
+}
+
+// Works out the collision of s.still as g_collide says, and what the panel says about it.
+void BuildSolid(Renderer& r, Scene& s)
+{
+    const auto c0 = std::chrono::steady_clock::now();
+    s.turnedAway = dxm::BuildCollision(s.still, s.collision, g_collide);
+    s.collisionMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    s.ground = size_t(std::count(s.collision.ground.begin(), s.collision.ground.end(), uint8_t(1)));
+    s.skipped = s.roads = s.boxes = 0;
+    for (const dxm::Mesh& m : s.still.meshes) {
+        if (dxm::IsCollisionBounds(m, g_collide)) ++s.boxes;
+        else if (Named(m, g_collide.skip)) ++s.skipped;
+        else if (Named(m, g_collide.road)) ++s.roads;
+    }
+    s.solid.ranges.clear();
+    for (size_t i = 0; i + 5 < s.collision.ranges.size(); i += 6) {
+        Box range;
+        range.lo = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&s.collision.ranges[i]));
+        range.hi = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(&s.collision.ranges[i + 3]));
+        s.solid.ranges.push_back(range);
+    }
+    // which sides of each square are the outside of the range: the squares all have one size and lie on one grid
+    s.solid.open.assign(s.solid.ranges.size(), 0);
+    if (s.solid.ranges.size() > 64) {
+        const float size = XMVectorGetX(s.solid.ranges[0].hi) - XMVectorGetX(s.solid.ranges[0].lo);
+        const auto key = [&](const Box& b, int dx, int dz) {
+            const int64_t x = int64_t(std::llround(XMVectorGetX(b.lo) / size)) + dx, z = int64_t(std::llround(XMVectorGetZ(b.lo) / size)) + dz;
+            return uint64_t(x) << 32 | uint32_t(z);
+        };
+        std::unordered_set<uint64_t> there;
+        for (const Box& b : s.solid.ranges) there.insert(key(b, 0, 0));
+        const int next[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
+        for (size_t i = 0; i < s.solid.ranges.size(); ++i)
+            for (int side = 0; side < 4; ++side)
+                if (!there.count(key(s.solid.ranges[i], next[side][0], next[side][1]))) s.solid.open[i] |= uint8_t(1 << side);
+    }
+    r.CreateSolid(s.collision, s.solid);
+    // What the camera looks at: the road when one is named, or else every mesh not named to drive through.
+    // Not the triangles kept, so that it stays put while the range is changed.
+    s.solid.framed = false;
+    if (s.skipped || s.roads) {
+        Box all;
+        all.lo = XMVectorReplicate(FLT_MAX);
+        all.hi = XMVectorReplicate(-FLT_MAX);
+        for (const dxm::Mesh& m : s.still.meshes) {
+            if (m.vertices.empty() || dxm::IsCollisionBounds(m, g_collide) || Named(m, g_collide.skip)) continue;
+            if (s.roads && !Named(m, g_collide.road)) continue;
+            all.lo = XMVectorMin(all.lo, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMin)));
+            all.hi = XMVectorMax(all.hi, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(m.boundsMax)));
+            s.solid.framed = true;
+        }
+        if (s.roads) { // a road is flat: some height, for what stands beside it
+            const XMVECTOR size = XMVectorSubtract(all.hi, all.lo);
+            all.hi = XMVectorSetY(all.hi, XMVectorGetY(all.hi) + 0.15f * std::max(XMVectorGetX(size), XMVectorGetZ(size)));
+        }
+        s.solid.box = all;
+    }
+    std::printf("collision: %zu triangles (%zu ground), %zu nodes, built in %.1f ms\n", s.collision.TriangleCount(), s.ground, s.collision.nodes.size(), s.collisionMs);
+}
 
 // Null and a reason in `error` if the file cannot be shown; what was shown before is then left as it was.
 // `cpuSkin`: bend on the CPU at `time` and show the result as a mesh that does not bend, for checking the shader.
@@ -749,6 +909,13 @@ std::unique_ptr<Scene> Open(Renderer& r, const wchar_t* path, const dxm::ModelOp
         s->draws += m.subMeshes.size();
     }
     for (const dxm::Skin& skin : s->model.skins) s->joints += skin.joints.size();
+
+    // Collision is for a map that stands still, so it is built from the file read once more with every mesh in its place.
+    {
+        dxm::ModelOptions plain = options;
+        plain.keepNodes = plain.keepSkin = plain.loadTextures = false;
+        if (dxm::Load(path, s->still, plain)) BuildSolid(r, *s);
+    }
     s->texturesLoaded = size_t(std::count_if(s->gpu.textures.begin(), s->gpu.textures.end(), [](const auto& t) { return t != nullptr; }));
     std::printf("uploaded %.2f MB to the GPU, %zu of %zu textures\n", double(s->gpu.bytes) / 1048576.0, s->texturesLoaded, s->gpu.textures.size());
     for (const dxm::Animation& a : s->model.animations) std::printf("animation \"%s\": %.2f s, %zu moving parts\n", a.name.c_str(), a.duration, a.tracks.size());
@@ -841,6 +1008,33 @@ HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s,
     if (view.grid) ui.Label(L"Grid lines are " + (gridStep < 0.999f ? Fixed(gridStep * 100, gridStep < 0.00999f ? 1 : 0) + L" cm" : Fixed(gridStep, 0) + L" m") + L" apart", MiniUI::kDim);
     if (view.axes) ui.Label(L"Axes: X red, Y green (up), Z blue", MiniUI::kDim);
 
+    ui.Heading(L"Collision");
+    const dxm::CollisionMesh& hit = s.collision;
+    ui.Columns(1);
+    if (ui.Button(L"Collision view  (C)", view.collision)) view.collision = !view.collision;
+    if (hit.nodes.empty()) {
+        ui.Label(L"Nothing solid in this file", MiniUI::kDim);
+    } else {
+        ui.Label(L"Triangles", MiniUI::kText, Count(hit.TriangleCount()) + L" of " + Count(s.triangles));
+        ui.Label(L"Ground / walls", MiniUI::kText, Count(s.ground) + L" / " + Count(hit.TriangleCount() - s.ground));
+        if (s.boxes || s.roads) ui.Label(L"Out of range", MiniUI::kText, Count(s.turnedAway) + L" left out");
+        if (s.boxes) ui.Label(L"Boxes in the file", MiniUI::kText, Count(s.boxes));
+        if (s.skipped) ui.Label(L"Left out by name", MiniUI::kText, Count(s.skipped) + L" meshes");
+        ui.Label(L"Built in", MiniUI::kText, Fixed(s.collisionMs, 1) + L" ms");
+        ui.Label(L"Memory", MiniUI::kText,
+                 Fixed(double(hit.triangles.size() * 4 + hit.sources.size() * 5 + hit.nodes.size() * sizeof(dxm::CollisionMesh::Node)) / 1048576.0, 2) + L" MB");
+        if (view.collision) ui.Label(L"Green is ground, orange is wall, yellow is the range", MiniUI::kDim);
+    }
+    if (s.roads) { // how far from the road collision is kept
+        ui.Label(L"Kept near the road", MiniUI::kText, Count(s.roads) + (s.roads == 1 ? L" mesh" : L" meshes"));
+        if (ui.Slider(L"To the side  " + Fixed(g_collide.roadMargin, 1) + L" m", g_collide.roadMargin, 0, 40)) view.rebuild = true;
+        if (ui.Slider(L"Above  " + Fixed(g_collide.roadAbove, 1) + L" m", g_collide.roadAbove, 0, 30)) view.rebuild = true;
+        if (ui.Slider(L"Below  " + Fixed(g_collide.roadBelow, 1) + L" m", g_collide.roadBelow, 0, 10)) view.rebuild = true;
+        if (ui.Slider(L"Squares of  " + Fixed(g_collide.roadCell, 1) + L" m", g_collide.roadCell, 1, 50)) view.rebuild = true;
+    } else {
+        ui.Label(L"Pick a mesh below to call it the road", MiniUI::kDim);
+    }
+
     ui.Heading(L"Animation");
     Playback& play = *s.play;
     if (model.animations.empty()) ui.Label(L"The file has none", MiniUI::kDim);
@@ -873,6 +1067,17 @@ HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s,
         const std::wstring kind = m.skin != dxm::kNoSkin ? L"  bends" : m.node != dxm::kNoNode && !model.animations.empty() ? L"  part" : L"";
         if (ui.Row(m.name.empty() ? L"(no name)" : Wide(m.name), view.only == int(i), Count(m.indices.size() / 3) + L" tris" + kind)) view.only = view.only == int(i) ? -1 : int(i);
         if (view.only != int(i)) continue;
+        if (!m.name.empty()) { // what the chosen mesh is to a car
+            const auto toggle = [&](std::vector<std::string>& names, std::vector<std::string>& other) {
+                const auto found = std::find(names.begin(), names.end(), m.name);
+                if (found != names.end()) names.erase(found);
+                else names.push_back(m.name), other.erase(std::remove(other.begin(), other.end(), m.name), other.end());
+                view.rebuild = true;
+            };
+            ui.Columns(2);
+            if (ui.Button(L"Road: drive on", Named(m, g_collide.road))) toggle(g_collide.road, g_collide.skip);
+            if (ui.Button(L"Skip: drive through", Named(m, g_collide.skip))) toggle(g_collide.skip, g_collide.road);
+        }
         for (const dxm::SubMesh& sub : m.subMeshes) { // what the chosen mesh is made of
             const dxm::Material& material = model.materials[sub.material];
             const wchar_t* mode = material.alphaMode == dxm::AlphaMode::Blend ? L"blend" : material.alphaMode == dxm::AlphaMode::Mask ? L"mask" : L"opaque";
@@ -940,6 +1145,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == 'A') view.axes = !view.axes;
         else if (wp == 'B') view.bones = !view.bones;
         else if (wp == 'W') view.wire = !view.wire;
+        else if (wp == 'C') view.collision = !view.collision;
         else if (wp >= '1' && wp <= '4') view.mode = int(wp - '1');
         return 0;
     case WM_MOUSEWHEEL: { // goes to the window with the keyboard, wherever the mouse is
@@ -1062,6 +1268,10 @@ void RunWindow(Renderer& r, std::unique_ptr<Scene> scene, const dxm::ModelOption
                 error = "Cannot show " + Narrow(FileName(path)) + ": " + error;
             }
         }
+        if (g_shell.view.rebuild) {
+            g_shell.view.rebuild = false;
+            BuildSolid(r, *scene); // the frame before this one is done with the old buffer: each is waited for
+        }
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::chrono::duration<float>(now - last).count();
         last = now;
@@ -1069,7 +1279,7 @@ void RunWindow(Renderer& r, std::unique_ptr<Scene> scene, const dxm::ModelOption
         if (g_shell.view.playing) seconds += dt * g_shell.view.speed;
 
         r.Reset();
-        r.DrawScene(scene->model, scene->gpu, g_camera, g_shell.view, scene->play->At(seconds), scene->box);
+        r.DrawScene(scene->model, scene->gpu, g_camera, g_shell.view, scene->play->At(seconds), scene->box, scene->solid);
         ComPtr<ID3D12Resource> back;
         Check(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)), "GetBuffer");
         r.Barrier(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1101,6 +1311,12 @@ int wmain(int argc, wchar_t** argv)
         else if (is(L"--grid")) view.grid = true;
         else if (is(L"--axes")) view.axes = true;
         else if (is(L"--bones")) view.bones = true;
+        else if (is(L"--collision")) view.collision = true;
+        else if (is(L"--skip") && i + 1 < argc) g_collide.skip.push_back(Narrow(argv[++i]));
+        else if (is(L"--road") && i + 1 < argc) g_collide.road.push_back(Narrow(argv[++i]));
+        else if (is(L"--road-margin") && i + 1 < argc) g_collide.roadMargin = float(_wtof(argv[++i]));
+        else if (is(L"--road-above") && i + 1 < argc) g_collide.roadAbove = float(_wtof(argv[++i]));
+        else if (is(L"--road-cell") && i + 1 < argc) g_collide.roadCell = float(_wtof(argv[++i]));
         else if (is(L"--debug")) debug = true;
         else if (is(L"--cpu-skin")) cpuSkin = true;
         else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
@@ -1116,10 +1332,11 @@ int wmain(int argc, wchar_t** argv)
     if (usage) {
         std::fputs("usage: dxmview [file.fbx|file.glb] [--textures DIR] [--time SECONDS] [--yaw DEG] [--pitch DEG] [--zoom F]\n"
                    "               [--normals | --uv | --no-texture] [--wire] [--grid] [--axes] [--bones] [--only MESH]\n"
+                   "               [--collision] [--skip NAME]... [--road NAME]... [--road-margin M] [--road-above M] [--road-cell M]\n"
                    "               [--shot out.bmp] [--panel-shot out.png] [--cpu-skin] [--debug]\n"
                    "without a file, a dialog asks for one\n"
                    "in the window: drag to turn, wheel to zoom, drop a file or press O to show another, F5 to read it again,\n"
-                   "               Space play/pause, 1-4 view, W wireframe, G grid, A axes, B skeleton, Esc to close\n", stderr);
+                   "               Space play/pause, 1-4 view, W wireframe, G grid, A axes, B skeleton, C collision, Esc to close\n", stderr);
         return 2;
     }
 
@@ -1144,7 +1361,7 @@ int wmain(int argc, wchar_t** argv)
     if (shot || panelShot) {
         if (shot) {
             r.Reset();
-            r.DrawScene(scene->model, scene->gpu, g_camera, view, scene->play->At(time), scene->box);
+            r.DrawScene(scene->model, scene->gpu, g_camera, view, scene->play->At(time), scene->box, scene->solid);
             SaveShot(r, shot);
         }
         if (panelShot) SavePanel(g_shell.ui, *scene, view, time, r.gridStep, panelShot);
