@@ -33,6 +33,11 @@ foreach ($m in @($fbx) + @($glb)) {
     if ($LASTEXITCODE -ne 0) { $failed += "C++14 API: $m" }
 }
 
+# collision: cases worked out by hand, then each model against a search through every triangle
+Write-Host '== collision'
+& (Join-Path $root 'build\collide_test.exe') @($fbx + $glb)
+if ($LASTEXITCODE -ne 0) { $failed += 'collision' }
+
 # once more through dxm::LoadMemory
 $env:DXM_LOAD_MEMORY = '1'
 try {

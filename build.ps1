@@ -12,7 +12,7 @@ if (-not $vs) { throw 'Visual Studio with C++ tools not found' }
 $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 
 # The single file. Sources go in an order that puts each internal header before its first use.
-$order = 'inflate', 'fbx_reader', 'json', 'mesh_builder', 'image', 'texture', 'glb', 'model', 'pose', 'dx12_upload'
+$order = 'inflate', 'fbx_reader', 'json', 'mesh_builder', 'image', 'texture', 'glb', 'model', 'pose', 'collide', 'dx12_upload'
 $missing = Get-ChildItem (Join-Path $root 'src') -Filter *.cpp | Where-Object { $order -notcontains $_.BaseName }
 if ($missing) { throw "add to `$order in build.ps1: $($missing.Name -join ', ')" }
 $seen = @{}
@@ -44,6 +44,7 @@ $cmd = "`"$vcvars`" >nul 2>nul && cd /d `"$root`"" +
     " && cl $common /c single\dx12model.cpp /Fo`"$out\single.obj`"" +
     " && lib /nologo /out:$lib $objs" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" tests\cpp14_test.cpp /Fe`"$out\cpp14_test.exe`" /link `"$out\single.obj`"" +
+    " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" tests\collide_test.cpp /Fe`"$out\collide_test.exe`" /link `"$out\single.obj`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\print_model.cpp /Fe`"$out\print_model.exe`" /link `"$out\single.obj`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\separate_buffers.cpp /Fe`"$out\separate_buffers.exe`" /link `"$out\single.obj`"" +
     " && cl /nologo /std:c++14 /utf-8 /EHsc /W4 $opt /Iinclude /Fo`"$out\\`" examples\moving_parts.cpp /Fe`"$out\moving_parts.exe`" /link `"$out\single.obj`"" +

@@ -1,0 +1,246 @@
+// Collision: shapes whose answer is known by hand, then every model given on the command line
+// against a search that looks at every triangle. Built as C++14, like a game would use the header.
+#include "dx12model/collide.h"
+
+#include <algorithm>
+#include <clocale>
+#include <cmath>
+#include <cstdio>
+
+static int g_failed = 0;
+
+static void Check(bool ok, const char* what)
+{
+    if (ok) return;
+    std::printf("FAILED: %s\n", what);
+    ++g_failed;
+}
+
+static bool Near(float a, float b, float tolerance = 1.0e-4f)
+{
+    return std::fabs(a - b) <= tolerance;
+}
+
+static bool Near3(const float* a, float x, float y, float z, float tolerance = 1.0e-4f)
+{
+    return Near(a[0], x, tolerance) && Near(a[1], y, tolerance) && Near(a[2], z, tolerance);
+}
+
+static void AddQuad(dxm::Mesh& mesh, const float a[3], const float b[3], const float c[3], const float d[3])
+{
+    const uint32_t base = uint32_t(mesh.vertices.size());
+    const float* corners[4] = {a, b, c, d};
+    for (const float* corner : corners) {
+        dxm::Vertex v = {};
+        std::copy(corner, corner + 3, v.position);
+        mesh.vertices.push_back(v);
+        for (int k = 0; k < 3; ++k) {
+            mesh.boundsMin[k] = mesh.vertices.size() == 1 ? corner[k] : std::min(mesh.boundsMin[k], corner[k]);
+            mesh.boundsMax[k] = mesh.vertices.size() == 1 ? corner[k] : std::max(mesh.boundsMax[k], corner[k]);
+        }
+    }
+    const uint32_t order[6] = {0, 1, 2, 0, 2, 3};
+    for (uint32_t i : order) mesh.indices.push_back(base + i);
+}
+
+// A floor from (0,0,0) to (10,0,10) and a wall standing on its x = 0 edge, 4 high.
+static dxm::Model Room()
+{
+    dxm::Model model;
+    model.meshes.resize(2);
+    model.meshes[0].name = "Floor";
+    const float f[4][3] = {{0, 0, 0}, {0, 0, 10}, {10, 0, 10}, {10, 0, 0}};
+    AddQuad(model.meshes[0], f[0], f[1], f[2], f[3]);
+    model.meshes[1].name = "Wall";
+    const float w[4][3] = {{0, 0, 0}, {0, 4, 0}, {0, 4, 10}, {0, 0, 10}};
+    AddQuad(model.meshes[1], w[0], w[1], w[2], w[3]);
+    return model;
+}
+
+static void ByHand()
+{
+    const dxm::Model model = Room();
+    dxm::CollisionMesh mesh;
+    Check(dxm::BuildCollision(model, mesh) == 0 && mesh.TriangleCount() == 4, "the room has four triangles");
+    Check(mesh.triangles.size() == 36 && !mesh.nodes.empty(), "the room has corners and a tree");
+
+    dxm::Contact c;
+    const float above[3] = {5, 0.75f, 5};
+    Check(dxm::CollideSphere(mesh, above, 1, c), "a sphere resting into the floor touches it");
+    Check(Near3(c.normal, 0, 1, 0) && Near(c.depth, 0.25f) && Near3(c.point, 5, 0, 5), "the floor pushes straight up by what is inside it");
+    Check(model.meshes[mesh.sources[c.triangle]].name == "Floor", "the contact knows it came from the floor");
+
+    const float clear[3] = {5, 1.5f, 5};
+    Check(!dxm::CollideSphere(mesh, clear, 1, c), "a sphere above the floor touches nothing");
+    const float grazing[3] = {5, 1, 5};
+    Check(!dxm::CollideSphere(mesh, grazing, 1, c), "a sphere that only just touches is not a contact");
+
+    const float atWall[3] = {0.5f, 2, 5};
+    Check(dxm::CollideSphere(mesh, atWall, 1, c) && Near3(c.normal, 1, 0, 0) && Near(c.depth, 0.5f), "the wall pushes away from itself");
+
+    // past the far edge of the floor the nearest point is on the edge, and the push leans outwards
+    const float overEdge[3] = {10.6f, 0.6f, 5};
+    Check(dxm::CollideSphere(mesh, overEdge, 1, c) && Near3(c.point, 10, 0, 5), "past an edge the nearest point is on the edge");
+    Check(Near(c.depth, 1 - std::sqrt(0.72f)) && Near(c.normal[0], c.normal[1]) && c.normal[0] > 0, "an edge pushes diagonally");
+
+    const float overCorner[3] = {10.5f, 0.5f, 10.5f};
+    Check(dxm::CollideSphere(mesh, overCorner, 1, c) && Near3(c.point, 10, 0, 10), "past a corner the nearest point is the corner");
+
+    const float onFloor[3] = {5, 0, 5};
+    Check(dxm::CollideSphere(mesh, onFloor, 1, c) && Near(c.depth, 1) && Near(std::fabs(c.normal[1]), 1), "a centre on the triangle is pushed along the face normal");
+
+    // in the corner between floor and wall one push is not enough: the first leaves it inside the other
+    float corner[3] = {0.5f, 0.5f, 5}, pushed[3];
+    Check(dxm::PushOutSphere(mesh, corner, 1, pushed), "a sphere in the corner is pushed");
+    Check(corner[0] >= 1 - 1.0e-4f && corner[1] >= 1 - 1.0e-4f && Near(corner[2], 5), "after the push it is clear of both the floor and the wall");
+    Check(!dxm::CollideSphere(mesh, corner, 0.999f, c), "and touches neither any more");
+    Check(pushed[0] > 0.5f && pushed[1] > 0.5f && Near(pushed[0] * pushed[0] + pushed[1] * pushed[1] + pushed[2] * pushed[2], 1), "the push points out of the corner");
+
+    // a car is always a little into the road; asked for walls only, the road is not in the way
+    Check(mesh.ground.size() == 4 && std::count(mesh.ground.begin(), mesh.ground.end(), uint8_t(1)) == 2, "the two floor triangles are ground, the two of the wall are not");
+    Check(!dxm::CollideSphere(mesh, above, 1, c, true), "the floor is not a wall");
+    float low[3] = {0.5f, 0.5f, 5};
+    Check(dxm::PushOutSphere(mesh, low, 1, pushed, true) && Near3(low, 1, 0.5f, 5) && Near3(pushed, 1, 0, 0), "walls only: the wall pushes sideways and the floor leaves the height alone");
+    dxm::CollisionOptions steep;
+    steep.groundSlope = 2; // nothing is that flat
+    dxm::CollisionMesh allWalls;
+    dxm::BuildCollision(model, allWalls, steep);
+    Check(dxm::CollideSphere(allWalls, above, 1, c, true), "what counts as ground is the caller's choice");
+
+    float untouched[3] = {5, 3, 5};
+    Check(!dxm::PushOutSphere(mesh, untouched, 1, pushed) && Near3(untouched, 5, 3, 5), "a sphere that touches nothing stays where it is");
+}
+
+static void Filters()
+{
+    dxm::Model model = Room();
+    dxm::CollisionMesh mesh;
+    dxm::CollisionOptions options;
+    options.skip.push_back("Wa");
+    Check(dxm::BuildCollision(model, mesh, options) == 0 && mesh.TriangleCount() == 2, "a skipped mesh is left out");
+    dxm::Contact c;
+    const float atWall[3] = {0.5f, 2, 5};
+    Check(!dxm::CollideSphere(mesh, atWall, 1, c), "and no longer stops anything");
+
+    // a box around the wall only: the floor triangles reach into it too, so they stay whole
+    model.meshes.emplace_back();
+    model.meshes[2].name = "COL_Bounds.001";
+    const float nearWall[4][3] = {{-1, 1, 2}, {-1, 3, 2}, {1, 3, 8}, {1, 1, 8}};
+    AddQuad(model.meshes[2], nearWall[0], nearWall[1], nearWall[2], nearWall[3]);
+    Check(dxm::IsCollisionBounds(model.meshes[2]) && !dxm::IsCollisionBounds(model.meshes[0]), "a bounds mesh is known by its name");
+    Check(dxm::BuildCollision(model, mesh) == 2 && mesh.TriangleCount() == 2, "a box above the floor turns the floor away and is not solid itself");
+    Check(model.meshes[mesh.sources[0]].name == "Wall" && model.meshes[mesh.sources[1]].name == "Wall", "what is left is the wall");
+
+    const float low[4][3] = {{-1, -1, 2}, {-1, 3, 2}, {1, 3, 8}, {1, -1, 8}};
+    model.meshes[2] = dxm::Mesh();
+    model.meshes[2].name = "COL_Bounds";
+    AddQuad(model.meshes[2], low[0], low[1], low[2], low[3]);
+    Check(dxm::BuildCollision(model, mesh) == 0 && mesh.TriangleCount() == 4, "a triangle that reaches into the box stays, whole");
+    const float farOnFloor[3] = {9, 0.5f, 9};
+    Check(dxm::CollideSphere(mesh, farOnFloor, 1, c), "even its far end still stops a sphere");
+
+    // not placed yet: such a mesh has no place in a map that does not move
+    model = Room();
+    model.meshes[1].node = 0;
+    Check(dxm::BuildCollision(model, mesh) == 0 && mesh.TriangleCount() == 2, "a mesh that hangs on a node is left out");
+
+    dxm::Model empty;
+    Check(dxm::BuildCollision(empty, mesh) == 0 && mesh.nodes.empty() && !dxm::CollideSphere(mesh, atWall, 1, c), "an empty model collides with nothing");
+}
+
+// The slow way: every triangle, the same rule for which is nearest.
+static bool Slow(const dxm::CollisionMesh& mesh, const float* centre, float radius, float& depth, size_t& touching)
+{
+    // through a single-triangle mesh, so that the triangle test itself is the library's
+    dxm::CollisionMesh one;
+    one.sources.push_back(0);
+    one.nodes.resize(1);
+    one.nodes[0].first = 0;
+    one.nodes[0].count = 1;
+    for (int a = 0; a < 3; ++a) {
+        one.nodes[0].min[a] = -3.0e38f;
+        one.nodes[0].max[a] = 3.0e38f;
+    }
+    one.triangles.resize(9);
+    depth = 0;
+    touching = 0;
+    for (size_t t = 0; t < mesh.TriangleCount(); ++t) {
+        std::copy_n(&mesh.triangles[t * 9], 9, one.triangles.begin());
+        dxm::Contact c;
+        if (!dxm::CollideSphere(one, centre, radius, c)) continue;
+        ++touching;
+        depth = std::max(depth, c.depth);
+    }
+    return touching != 0;
+}
+
+static bool AgainstSlow(const wchar_t* file)
+{
+    dxm::Model model;
+    dxm::ModelOptions options;
+    options.loadTextures = false;
+    const dxm::Result r = dxm::Load(file, model, options);
+    if (!r) return std::printf("cannot load %ls: %s\n", file, r.error.c_str()), false;
+    dxm::CollisionMesh mesh;
+    dxm::BuildCollision(model, mesh);
+    if (mesh.nodes.empty()) return std::printf("%ls: no triangles\n", file), true;
+
+    // the tree must hold every triangle exactly once, inside the box of its leaf
+    std::vector<uint8_t> seen(mesh.TriangleCount(), 0);
+    bool sound = true;
+    for (const dxm::CollisionMesh::Node& node : mesh.nodes) {
+        if (node.count == 0) {
+            sound = sound && node.first + 1 < mesh.nodes.size();
+            continue;
+        }
+        for (uint32_t t = node.first; t < node.first + node.count && sound; ++t) {
+            sound = t < seen.size() && !seen[t]++;
+            for (int k = 0; k < 9 && sound; ++k) sound = mesh.triangles[size_t(t) * 9 + k] >= node.min[k % 3] && mesh.triangles[size_t(t) * 9 + k] <= node.max[k % 3];
+        }
+    }
+    sound = sound && std::count(seen.begin(), seen.end(), uint8_t(1)) == std::ptrdiff_t(seen.size());
+    if (!sound) return std::printf("%ls: the tree does not hold every triangle once\n", file), false;
+
+    // spheres around points of the surface, so that most of them touch something
+    const float* lo = mesh.nodes[0].min;
+    const float* hi = mesh.nodes[0].max;
+    const float size = std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+    uint32_t seed = 2026;
+    const auto random = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return float(seed >> 8) * (1.0f / 16777216.0f);
+    };
+    const int kSpheres = 400;
+    int touched = 0;
+    for (int i = 0; i < kSpheres; ++i) {
+        const float radius = size * (0.002f + 0.02f * random());
+        const float* corner = &mesh.triangles[size_t(random() * float(mesh.TriangleCount() - 1)) * 9];
+        float centre[3];
+        for (int a = 0; a < 3; ++a) centre[a] = corner[a] + (random() - 0.5f) * 3 * radius;
+
+        float slowDepth;
+        size_t touching;
+        const bool slow = Slow(mesh, centre, radius, slowDepth, touching);
+        dxm::Contact c;
+        const bool fast = dxm::CollideSphere(mesh, centre, radius, c);
+        if (slow != fast || (fast && !Near(c.depth, slowDepth, radius * 1.0e-4f)))
+            return std::printf("%ls: sphere %d: the tree says %s depth %g, every triangle says %s depth %g\n", file, i, fast ? "hit" : "miss", fast ? c.depth : 0.0f,
+                               slow ? "hit" : "miss", slowDepth),
+                   false;
+        touched += fast;
+    }
+    std::printf("%ls: %zu triangles, %zu nodes, %d of %d spheres touch, all as the slow search says\n", file, mesh.TriangleCount(), mesh.nodes.size(), touched, kSpheres);
+    return true;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    std::setlocale(LC_ALL, ""); // or %ls prints nothing for a path that is not ASCII
+    ByHand();
+    Filters();
+    for (int i = 1; i < argc; ++i)
+        if (!AgainstSlow(argv[i])) ++g_failed;
+    if (g_failed) return std::printf("%d failed\n", g_failed), 1;
+    std::puts("ok");
+    return 0;
+}

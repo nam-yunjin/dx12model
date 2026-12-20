@@ -3476,6 +3476,339 @@ void SkinVertices(const Mesh& mesh, const float* skinMatrices, Vertex* out)
 }
 }
 
+// ---- collide.cpp
+#include "dx12model/collide.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace dxm {
+namespace {
+
+constexpr float kHuge = 3.0e38f;
+constexpr uint32_t kLeafSize = 4;
+// The queries keep the nodes still to visit on a fixed stack; a tree no deeper than this cannot overflow it.
+constexpr int kMaxDepth = 56;
+constexpr int kStackSize = kMaxDepth + 8;
+
+struct Box {
+    float min[3] = {kHuge, kHuge, kHuge}, max[3] = {-kHuge, -kHuge, -kHuge};
+
+    void Add(const float* p)
+    {
+        for (int a = 0; a < 3; ++a) {
+            min[a] = std::min(min[a], p[a]);
+            max[a] = std::max(max[a], p[a]);
+        }
+    }
+    void Add(const Box& b)
+    {
+        Add(b.min);
+        Add(b.max);
+    }
+    // Half the surface area: what the cost of a split is weighed by.
+    float Area() const
+    {
+        const float x = max[0] - min[0], y = max[1] - min[1], z = max[2] - min[2];
+        return x * y + y * z + z * x;
+    }
+    bool Touches(const Box& b) const
+    {
+        return max[0] >= b.min[0] && min[0] <= b.max[0] && max[1] >= b.min[1] && min[1] <= b.max[1] && max[2] >= b.min[2] && min[2] <= b.max[2];
+    }
+};
+
+// A triangle while the tree is being built: where it is, and which one it is.
+struct Item {
+    Box box;
+    float centre[3];
+    uint32_t triangle;
+    uint8_t ground;
+};
+
+bool StartsWith(const std::string& name, const std::string& prefix)
+{
+    return !prefix.empty() && name.compare(0, prefix.size(), prefix) == 0;
+}
+
+void SetNode(CollisionMesh::Node& node, const Box& box, uint32_t first, uint32_t count)
+{
+    std::copy(box.min, box.min + 3, node.min);
+    std::copy(box.max, box.max + 3, node.max);
+    node.first = first;
+    node.count = count;
+}
+
+// Splits nodes[at] where it costs a query the least: the triangles go into a few bins along each
+// axis, and every boundary between bins is tried (the surface area heuristic).
+void Split(std::vector<CollisionMesh::Node>& nodes, std::vector<Item>& items, uint32_t at, int depth)
+{
+    const uint32_t first = nodes[at].first, count = nodes[at].count;
+    if (count <= kLeafSize || depth >= kMaxDepth) return;
+
+    Box centres;
+    for (uint32_t i = first; i < first + count; ++i) centres.Add(items[i].centre);
+
+    constexpr int kBins = 12;
+    float bestCost = kHuge, bestAt = 0;
+    int bestAxis = -1;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float extent = centres.max[axis] - centres.min[axis];
+        if (!(extent > 0)) continue;
+        Box bins[kBins];
+        uint32_t counts[kBins] = {};
+        const float scale = kBins / extent;
+        for (uint32_t i = first; i < first + count; ++i) {
+            const int bin = std::min(kBins - 1, int((items[i].centre[axis] - centres.min[axis]) * scale));
+            bins[bin].Add(items[i].box);
+            ++counts[bin];
+        }
+        float rightArea[kBins] = {};
+        uint32_t rightCount[kBins] = {};
+        Box grow;
+        uint32_t n = 0;
+        for (int i = kBins - 1; i > 0; --i) {
+            if (counts[i]) grow.Add(bins[i]);
+            n += counts[i];
+            rightCount[i] = n;
+            rightArea[i] = n ? grow.Area() : 0;
+        }
+        grow = Box();
+        n = 0;
+        for (int i = 0; i < kBins - 1; ++i) {
+            if (counts[i]) grow.Add(bins[i]);
+            n += counts[i];
+            if (!n || !rightCount[i + 1]) continue;
+            const float cost = grow.Area() * float(n) + rightArea[i + 1] * float(rightCount[i + 1]);
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestAxis = axis;
+                bestAt = centres.min[axis] + float(i + 1) / scale;
+            }
+        }
+    }
+    if (bestAxis < 0) return; // every triangle has the same centre
+
+    const auto begin = items.begin() + first;
+    uint32_t left = uint32_t(std::partition(begin, begin + count, [&](const Item& item) { return item.centre[bestAxis] < bestAt; }) - begin);
+    if (left == 0 || left == count) {
+        // rounding put everything on one side: halve by count instead
+        left = count / 2;
+        std::nth_element(begin, begin + left, begin + count, [&](const Item& a, const Item& b) { return a.centre[bestAxis] < b.centre[bestAxis]; });
+    }
+
+    Box leftBox, rightBox;
+    for (uint32_t i = first; i < first + left; ++i) leftBox.Add(items[i].box);
+    for (uint32_t i = first + left; i < first + count; ++i) rightBox.Add(items[i].box);
+    const uint32_t child = uint32_t(nodes.size());
+    nodes.emplace_back();
+    nodes.emplace_back();
+    SetNode(nodes[child], leftBox, first, left);
+    SetNode(nodes[child + 1], rightBox, first + left, count - left);
+    nodes[at].first = child;
+    nodes[at].count = 0;
+    Split(nodes, items, child, depth + 1);
+    Split(nodes, items, child + 1, depth + 1);
+}
+
+float Dot(const float* a, const float* b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+// The point of a triangle nearest to p: the corner, edge or face whose region p is in.
+// (Ericson, Real-Time Collision Detection, 5.1.5)
+void ClosestPoint(const float* p, const float* t, float* out)
+{
+    const float* a = t;
+    const float* b = t + 3;
+    const float* c = t + 6;
+    const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    const auto set = [&](float v, float w) {
+        for (int i = 0; i < 3; ++i) out[i] = a[i] + ab[i] * v + ac[i] * w;
+    };
+    const float ap[3] = {p[0] - a[0], p[1] - a[1], p[2] - a[2]};
+    const float d1 = Dot(ab, ap), d2 = Dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return set(0, 0);
+    const float bp[3] = {p[0] - b[0], p[1] - b[1], p[2] - b[2]};
+    const float d3 = Dot(ab, bp), d4 = Dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return set(1, 0);
+    const float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) return set(d1 / (d1 - d3), 0);
+    const float cp[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    const float d5 = Dot(ab, cp), d6 = Dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return set(0, 1);
+    const float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) return set(0, d2 / (d2 - d6));
+    const float va = d3 * d6 - d5 * d4;
+    if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return set(1 - w, w);
+    }
+    const float sum = va + vb + vc;
+    if (!(sum > 0)) return set(0, 0); // no area: the build leaves these out, but a caller may fill the arrays itself
+    set(vb / sum, vc / sum);
+}
+}
+
+bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options)
+{
+    return StartsWith(mesh.name, options.bounds);
+}
+
+size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options)
+{
+    out = CollisionMesh();
+
+    std::vector<Box> ranges;
+    for (const Mesh& mesh : model.meshes) {
+        if (!IsCollisionBounds(mesh, options) || mesh.vertices.empty()) continue;
+        Box box;
+        box.Add(mesh.boundsMin);
+        box.Add(mesh.boundsMax);
+        ranges.push_back(box);
+    }
+
+    size_t most = 0;
+    for (const Mesh& mesh : model.meshes) most += mesh.indices.size() / 3;
+    std::vector<Item> items;
+    std::vector<float> corners; // 9 per item, in the order the meshes give them
+    items.reserve(most);
+    corners.reserve(most * 9);
+
+    size_t turnedAway = 0;
+    for (size_t m = 0; m < model.meshes.size(); ++m) {
+        const Mesh& mesh = model.meshes[m];
+        if (mesh.node != kNoNode || mesh.skin != kNoSkin || IsCollisionBounds(mesh, options)) continue;
+        if (std::any_of(options.skip.begin(), options.skip.end(), [&](const std::string& prefix) { return StartsWith(mesh.name, prefix); })) continue;
+        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+            const uint32_t index[3] = {mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2]};
+            if (index[0] >= mesh.vertices.size() || index[1] >= mesh.vertices.size() || index[2] >= mesh.vertices.size()) continue;
+            const float* a = mesh.vertices[index[0]].position;
+            const float* b = mesh.vertices[index[1]].position;
+            const float* c = mesh.vertices[index[2]].position;
+            // a triangle without area has no side to push away from
+            const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            const float n[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]};
+            if (!(Dot(n, n) > 0)) continue;
+
+            Item item;
+            item.box.Add(a);
+            item.box.Add(b);
+            item.box.Add(c);
+            if (!ranges.empty() && std::none_of(ranges.begin(), ranges.end(), [&](const Box& range) { return range.Touches(item.box); })) {
+                ++turnedAway;
+                continue;
+            }
+            for (int k = 0; k < 3; ++k) item.centre[k] = (a[k] + b[k] + c[k]) * (1.0f / 3.0f);
+            item.triangle = uint32_t(items.size());
+            item.ground = n[1] >= options.groundSlope * std::sqrt(Dot(n, n));
+            items.push_back(item);
+            corners.insert(corners.end(), a, a + 3);
+            corners.insert(corners.end(), b, b + 3);
+            corners.insert(corners.end(), c, c + 3);
+            out.sources.push_back(uint32_t(m));
+        }
+    }
+    if (items.empty()) return turnedAway;
+
+    Box all;
+    for (const Item& item : items) all.Add(item.box);
+    out.nodes.reserve(items.size());
+    out.nodes.emplace_back();
+    SetNode(out.nodes[0], all, 0, uint32_t(items.size()));
+    Split(out.nodes, items, 0, 0);
+    out.nodes.shrink_to_fit();
+
+    // the tree refers to runs of triangles, so they go in the order the build left them in
+    const std::vector<uint32_t> sources = std::move(out.sources);
+    out.sources.resize(items.size());
+    out.triangles.resize(items.size() * 9);
+    out.ground.resize(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        std::copy_n(&corners[size_t(items[i].triangle) * 9], 9, &out.triangles[i * 9]);
+        out.sources[i] = sources[items[i].triangle];
+        out.ground[i] = items[i].ground;
+    }
+    return turnedAway;
+}
+
+bool CollideSphere(const CollisionMesh& mesh, const float centre[3], float radius, Contact& deepest, bool wallsOnly)
+{
+    if (mesh.nodes.empty() || !(radius > 0)) return false;
+    wallsOnly = wallsOnly && mesh.ground.size() == mesh.sources.size();
+    const float radius2 = radius * radius;
+    float best2 = radius2;
+    bool found = false;
+
+    uint32_t stack[kStackSize];
+    int top = 0;
+    stack[top++] = 0;
+    while (top) {
+        const CollisionMesh::Node& node = mesh.nodes[stack[--top]];
+        float d2 = 0;
+        for (int a = 0; a < 3; ++a) {
+            const float d = centre[a] < node.min[a] ? node.min[a] - centre[a] : centre[a] > node.max[a] ? centre[a] - node.max[a] : 0.0f;
+            d2 += d * d;
+        }
+        if (d2 >= best2) continue; // nothing in this box is nearer than what was found
+        if (node.count == 0) {
+            if (top + 2 > kStackSize) continue;
+            stack[top++] = node.first;
+            stack[top++] = node.first + 1;
+            continue;
+        }
+        for (uint32_t i = node.first; i < node.first + node.count; ++i) {
+            if (wallsOnly && mesh.ground[i]) continue;
+            float point[3];
+            ClosestPoint(centre, &mesh.triangles[size_t(i) * 9], point);
+            const float to[3] = {centre[0] - point[0], centre[1] - point[1], centre[2] - point[2]};
+            const float t2 = Dot(to, to);
+            if (t2 >= best2) continue;
+            best2 = t2;
+            found = true;
+            deepest.triangle = i;
+            std::copy(point, point + 3, deepest.point);
+        }
+    }
+    if (!found) return false;
+
+    const float distance = std::sqrt(best2);
+    deepest.depth = radius - distance;
+    const float* t = &mesh.triangles[size_t(deepest.triangle) * 9];
+    if (distance > radius * 1.0e-5f) {
+        for (int a = 0; a < 3; ++a) deepest.normal[a] = (centre[a] - deepest.point[a]) / distance;
+    } else {
+        // the centre lies on the triangle: only the face says which way is out
+        const float ab[3] = {t[3] - t[0], t[4] - t[1], t[5] - t[2]}, ac[3] = {t[6] - t[0], t[7] - t[1], t[8] - t[2]};
+        const float n[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]};
+        const float length = std::sqrt(Dot(n, n));
+        for (int a = 0; a < 3; ++a) deepest.normal[a] = length > 0 ? n[a] / length : (a == 1 ? 1.0f : 0.0f);
+    }
+    return true;
+}
+
+bool PushOutSphere(const CollisionMesh& mesh, float centre[3], float radius, float pushed[3], bool wallsOnly)
+{
+    float at[3] = {centre[0], centre[1], centre[2]};
+    bool touched = false;
+    for (int pass = 0; pass < 4; ++pass) {
+        Contact contact;
+        if (!CollideSphere(mesh, at, radius, contact, wallsOnly)) break;
+        touched = true;
+        for (int a = 0; a < 3; ++a) at[a] += contact.normal[a] * contact.depth;
+        if (pass == 0) std::copy(contact.normal, contact.normal + 3, pushed); // kept if the passes cancel out
+    }
+    if (!touched) return false;
+    const float moved[3] = {at[0] - centre[0], at[1] - centre[1], at[2] - centre[2]};
+    const float length = std::sqrt(Dot(moved, moved));
+    if (length > radius * 1.0e-5f)
+        for (int a = 0; a < 3; ++a) pushed[a] = moved[a] / length;
+    std::copy(at, at + 3, centre);
+    return true;
+}
+}
+
 // ---- dx12_upload.cpp
 #include "dx12model/dx12.h"
 
