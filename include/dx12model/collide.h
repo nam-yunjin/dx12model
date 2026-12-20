@@ -12,6 +12,11 @@
 
 namespace dxm {
 
+// How the names below pick meshes: a mesh is meant when its name is the given one, or starts with it
+// and goes on with something that is not a letter. "Road" means Road, Road.001 and Road_2, but not
+// RoadSideSand.
+bool MatchesName(const std::string& meshName, const std::string& given);
+
 struct CollisionOptions {
     // Meshes whose name starts with one of these are left out: what a car drives through, such as
     // checkpoints, boost pads, decals on the road and the sky.
@@ -21,6 +26,14 @@ struct CollisionOptions {
     // kept whole or not at all, and "reaches" goes by the triangle's own bounds. Draw the model
     // without these meshes: IsCollisionBounds tells which they are.
     std::string bounds = "COL_Bounds";
+    // Or let the road say where, with no box to place: meshes whose name starts with one of these are
+    // what is driven on, and only triangles near them are kept, roadMargin to each side and from
+    // roadBelow under to roadAbove over. Too narrow, and a car that leaves the road that far finds
+    // nothing there to stop it. The ground is worked out in squares of roadCell: smaller squares
+    // follow the road more closely. All four are in the units of the model, metres unless
+    // ModelOptions::unitsPerMeter says otherwise. With boxes as well, a triangle near either stays.
+    std::vector<std::string> road;
+    float roadMargin = 5, roadAbove = 4, roadBelow = 1, roadCell = 10;
     // A triangle counts as ground when it faces up at least this much: the y of its unit normal,
     // 1 for level and 0 for upright. 0.7 is a slope of about 45 degrees.
     float groundSlope = 0.7f;
@@ -38,6 +51,9 @@ struct CollisionMesh {
     std::vector<uint32_t> sources; // one per triangle: the index into Model::meshes it came from
     std::vector<uint8_t> ground;   // one per triangle: 1 if it is flat enough to drive on, see CollisionOptions::groundSlope
     std::vector<Node> nodes;       // nodes[0] is the whole mesh; empty when there are no triangles
+    // Where triangles were wanted, 6 floats each, min then max: the bounds boxes, then one for every
+    // square of ground the road reaches. Empty when every triangle was. For showing, not for queries.
+    std::vector<float> ranges;
 
     size_t TriangleCount() const { return sources.size(); }
 };
@@ -46,7 +62,7 @@ bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options = {});
 
 // Collects the triangles of every solid mesh and builds the tree. Expects a model loaded without
 // ModelOptions::keepNodes, where every vertex is already in its place; a mesh that still hangs on a
-// node or a skin is left out. Returns how many triangles the bounds boxes turned away.
+// node or a skin is left out. Returns how many triangles were turned away for being out of range.
 size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options = {});
 
 struct Contact {

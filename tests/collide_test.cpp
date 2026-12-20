@@ -116,11 +116,16 @@ static void Filters()
     dxm::Model model = Room();
     dxm::CollisionMesh mesh;
     dxm::CollisionOptions options;
-    options.skip.push_back("Wa");
+    options.skip.push_back("Wall");
     Check(dxm::BuildCollision(model, mesh, options) == 0 && mesh.TriangleCount() == 2, "a skipped mesh is left out");
     dxm::Contact c;
     const float atWall[3] = {0.5f, 2, 5};
     Check(!dxm::CollideSphere(mesh, atWall, 1, c), "and no longer stops anything");
+
+    Check(dxm::MatchesName("Road", "Road") && dxm::MatchesName("Road.001", "Road") && dxm::MatchesName("Road_2", "Road") && dxm::MatchesName("Road7", "Road"),
+          "a name means the mesh called that, and its numbered copies");
+    Check(!dxm::MatchesName("RoadSideSand", "Road") && !dxm::MatchesName("Roa", "Road") && !dxm::MatchesName("Road", ""), "but not a mesh whose name only begins the same");
+    Check(!dxm::MatchesName("\xEB\x8F\x84\xEB\xA1\x9C\xEC\x98\x86", "\xEB\x8F\x84\xEB\xA1\x9C"), "nor one that goes on with a letter outside ASCII");
 
     // a box around the wall only: the floor triangles reach into it too, so they stay whole
     model.meshes.emplace_back();
@@ -138,6 +143,40 @@ static void Filters()
     Check(dxm::BuildCollision(model, mesh) == 0 && mesh.TriangleCount() == 4, "a triangle that reaches into the box stays, whole");
     const float farOnFloor[3] = {9, 0.5f, 9};
     Check(dxm::CollideSphere(mesh, farOnFloor, 1, c), "even its far end still stops a sphere");
+
+    // the road says where: a 10 x 10 floor, a wall on its edge, a rock 30 away and a sign 20 up
+    model = Room();
+    model.meshes.resize(4);
+    model.meshes[2].name = "Rock";
+    const float rock[4][3] = {{40, 0, 4}, {40, 2, 4}, {40, 2, 6}, {40, 0, 6}};
+    AddQuad(model.meshes[2], rock[0], rock[1], rock[2], rock[3]);
+    model.meshes[3].name = "Sign";
+    const float sign[4][3] = {{4, 20, 4}, {4, 21, 4}, {6, 21, 6}, {6, 20, 6}};
+    AddQuad(model.meshes[3], sign[0], sign[1], sign[2], sign[3]);
+    dxm::CollisionOptions byRoad;
+    byRoad.road.push_back("Floor");
+    byRoad.roadMargin = 2;
+    byRoad.roadCell = 4;
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 4 && mesh.TriangleCount() == 4, "by the road: the wall on its edge stays, the far rock and the high sign go");
+    Check(!mesh.ranges.empty() && mesh.ranges.size() % 6 == 0, "and the squares it kept are there to be shown");
+    byRoad.roadMargin = 35;
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 2 && mesh.TriangleCount() == 6, "a wider margin reaches the rock");
+    byRoad.roadAbove = 25;
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 0 && mesh.TriangleCount() == 8, "more headroom reaches the sign");
+    byRoad.roadMargin = 2;
+    byRoad.roadAbove = 4;
+    byRoad.roadCell = 0; // not a size
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 4, "a cell size of nothing falls back to the default");
+    byRoad.roadCell = 4;
+    byRoad.road[0] = "NoSuchMesh";
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 0 && mesh.TriangleCount() == 8 && mesh.ranges.empty(), "a road that is not in the file limits nothing");
+    // a box and a road together: near either is enough
+    byRoad.road[0] = "Floor";
+    model.meshes.emplace_back();
+    model.meshes[4].name = "COL_Bounds";
+    const float atRock[4][3] = {{39, -1, 3}, {39, 3, 3}, {41, 3, 7}, {41, -1, 7}};
+    AddQuad(model.meshes[4], atRock[0], atRock[1], atRock[2], atRock[3]);
+    Check(dxm::BuildCollision(model, mesh, byRoad) == 2 && mesh.TriangleCount() == 6, "a box around the rock brings it back, next to what the road keeps");
 
     // not placed yet: such a mesh has no place in a map that does not move
     model = Room();

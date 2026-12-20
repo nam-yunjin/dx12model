@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace dxm {
 namespace {
@@ -47,10 +48,6 @@ struct Item {
     uint8_t ground;
 };
 
-bool StartsWith(const std::string& name, const std::string& prefix)
-{
-    return !prefix.empty() && name.compare(0, prefix.size(), prefix) == 0;
-}
 
 void SetNode(CollisionMesh::Node& node, const Box& box, uint32_t first, uint32_t count)
 {
@@ -172,9 +169,63 @@ void ClosestPoint(const float* p, const float* t, float* out)
 }
 }
 
+namespace {
+
+// The ground in squares, and for each square the road reaches, the heights worth keeping there.
+struct RoadCells {
+    struct Heights {
+        float min, max;
+    };
+    std::unordered_map<uint64_t, Heights> cells;
+    float size = 1;
+
+    static uint64_t Key(int32_t x, int32_t z) { return uint64_t(uint32_t(x)) << 32 | uint32_t(z); }
+    int32_t At(float v) const { return int32_t(std::floor(std::max(-1.0e9f, std::min(1.0e9f, v / size)))); }
+
+    void Add(const Box& box)
+    {
+        const int32_t x0 = At(box.min[0]), x1 = At(box.max[0]), z0 = At(box.min[2]), z1 = At(box.max[2]);
+        if (int64_t(x1 - x0 + 1) * int64_t(z1 - z0 + 1) > (1 << 20)) return; // not a piece of road: something the size of the horizon
+        for (int32_t x = x0; x <= x1; ++x)
+            for (int32_t z = z0; z <= z1; ++z) {
+                const auto found = cells.emplace(Key(x, z), Heights{box.min[1], box.max[1]});
+                if (found.second) continue;
+                found.first->second.min = std::min(found.first->second.min, box.min[1]);
+                found.first->second.max = std::max(found.first->second.max, box.max[1]);
+            }
+    }
+    bool Touches(const Box& box) const
+    {
+        const int32_t x0 = At(box.min[0]), x1 = At(box.max[0]), z0 = At(box.min[2]), z1 = At(box.max[2]);
+        const auto reaches = [&](const Heights& h) { return box.max[1] >= h.min && box.min[1] <= h.max; };
+        if (uint64_t(int64_t(x1 - x0 + 1) * int64_t(z1 - z0 + 1)) > cells.size()) { // a triangle wider than the road is long
+            for (const auto& cell : cells) {
+                const int32_t x = int32_t(uint32_t(cell.first >> 32)), z = int32_t(uint32_t(cell.first));
+                if (x >= x0 && x <= x1 && z >= z0 && z <= z1 && reaches(cell.second)) return true;
+            }
+            return false;
+        }
+        for (int32_t x = x0; x <= x1; ++x)
+            for (int32_t z = z0; z <= z1; ++z) {
+                const auto found = cells.find(Key(x, z));
+                if (found != cells.end() && reaches(found->second)) return true;
+            }
+        return false;
+    }
+};
+}
+
+bool MatchesName(const std::string& meshName, const std::string& given)
+{
+    if (given.empty() || meshName.compare(0, given.size(), given) != 0) return false;
+    if (meshName.size() == given.size()) return true;
+    const unsigned char next = static_cast<unsigned char>(meshName[given.size()]);
+    return !((next | 32) >= 'a' && (next | 32) <= 'z') && next < 128; // a byte of a letter outside ASCII is a letter too
+}
+
 bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options)
 {
-    return StartsWith(mesh.name, options.bounds);
+    return MatchesName(mesh.name, options.bounds);
 }
 
 size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options)
@@ -189,6 +240,41 @@ size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOpt
         box.Add(mesh.boundsMax);
         ranges.push_back(box);
     }
+    const auto named = [](const Mesh& mesh, const std::vector<std::string>& prefixes) {
+        return std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& prefix) { return MatchesName(mesh.name, prefix); });
+    };
+    const auto solid = [&](const Mesh& mesh) {
+        return mesh.node == kNoNode && mesh.skin == kNoSkin && !IsCollisionBounds(mesh, options) && !named(mesh, options.skip);
+    };
+    RoadCells road;
+    road.size = options.roadCell > 0 ? std::max(options.roadCell, 0.1f) : 10.0f; // nothing sensible given: the default
+    bool anyRoad = false;
+    for (const Mesh& mesh : model.meshes) {
+        if (!solid(mesh) || !named(mesh, options.road)) continue;
+        anyRoad = true;
+        for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+            if (mesh.indices[i] >= mesh.vertices.size() || mesh.indices[i + 1] >= mesh.vertices.size() || mesh.indices[i + 2] >= mesh.vertices.size()) continue;
+            Box reach;
+            for (int k = 0; k < 3; ++k) reach.Add(mesh.vertices[mesh.indices[i + k]].position);
+            reach.min[0] -= options.roadMargin;
+            reach.min[2] -= options.roadMargin;
+            reach.max[0] += options.roadMargin;
+            reach.max[2] += options.roadMargin;
+            reach.min[1] -= options.roadBelow;
+            reach.max[1] += options.roadAbove;
+            road.Add(reach);
+        }
+    }
+    const bool limited = !ranges.empty() || anyRoad;
+    for (const Box& box : ranges) {
+        out.ranges.insert(out.ranges.end(), box.min, box.min + 3);
+        out.ranges.insert(out.ranges.end(), box.max, box.max + 3);
+    }
+    for (const auto& cell : road.cells) {
+        const float x = float(int32_t(uint32_t(cell.first >> 32))) * road.size, z = float(int32_t(uint32_t(cell.first))) * road.size;
+        const float box[6] = {x, cell.second.min, z, x + road.size, cell.second.max, z + road.size};
+        out.ranges.insert(out.ranges.end(), box, box + 6);
+    }
 
     size_t most = 0;
     for (const Mesh& mesh : model.meshes) most += mesh.indices.size() / 3;
@@ -200,8 +286,7 @@ size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOpt
     size_t turnedAway = 0;
     for (size_t m = 0; m < model.meshes.size(); ++m) {
         const Mesh& mesh = model.meshes[m];
-        if (mesh.node != kNoNode || mesh.skin != kNoSkin || IsCollisionBounds(mesh, options)) continue;
-        if (std::any_of(options.skip.begin(), options.skip.end(), [&](const std::string& prefix) { return StartsWith(mesh.name, prefix); })) continue;
+        if (!solid(mesh)) continue;
         for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
             const uint32_t index[3] = {mesh.indices[i], mesh.indices[i + 1], mesh.indices[i + 2]};
             if (index[0] >= mesh.vertices.size() || index[1] >= mesh.vertices.size() || index[2] >= mesh.vertices.size()) continue;
@@ -217,7 +302,7 @@ size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOpt
             item.box.Add(a);
             item.box.Add(b);
             item.box.Add(c);
-            if (!ranges.empty() && std::none_of(ranges.begin(), ranges.end(), [&](const Box& range) { return range.Touches(item.box); })) {
+            if (limited && std::none_of(ranges.begin(), ranges.end(), [&](const Box& range) { return range.Touches(item.box); }) && !road.Touches(item.box)) {
                 ++turnedAway;
                 continue;
             }
