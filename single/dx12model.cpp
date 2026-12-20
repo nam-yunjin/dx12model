@@ -3714,7 +3714,7 @@ struct Number {
 };
 const Number kNumbers[] = {
     {"groundSlope", &CollisionOptions::groundSlope}, {"roadMargin", &CollisionOptions::roadMargin}, {"roadAbove", &CollisionOptions::roadAbove},
-    {"roadBelow", &CollisionOptions::roadBelow},     {"roadCell", &CollisionOptions::roadCell},
+    {"roadBelow", &CollisionOptions::roadBelow},     {"roadCell", &CollisionOptions::roadCell},     {"roadFence", &CollisionOptions::roadFence},
 };
 
 std::string Trimmed(const char* first, const char* last)
@@ -3832,13 +3832,14 @@ bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options)
     return MatchesName(mesh.name, options.bounds);
 }
 
-size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options)
+namespace {
+size_t Build(const Model& model, CollisionMesh& out, const CollisionOptions& options, bool roadOnly)
 {
     out = CollisionMesh();
 
     std::vector<Box> ranges;
     for (const Mesh& mesh : model.meshes) {
-        if (!IsCollisionBounds(mesh, options) || mesh.vertices.empty()) continue;
+        if (roadOnly || !IsCollisionBounds(mesh, options) || mesh.vertices.empty()) continue;
         Box box;
         box.Add(mesh.boundsMin);
         box.Add(mesh.boundsMax);
@@ -3848,13 +3849,13 @@ size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOpt
         return std::any_of(prefixes.begin(), prefixes.end(), [&](const std::string& prefix) { return MatchesName(mesh.name, prefix); });
     };
     const auto solid = [&](const Mesh& mesh) {
-        return mesh.node == kNoNode && mesh.skin == kNoSkin && !IsCollisionBounds(mesh, options) && !named(mesh, options.skip);
+        return mesh.node == kNoNode && mesh.skin == kNoSkin && !IsCollisionBounds(mesh, options) && !named(mesh, options.skip) && (!roadOnly || named(mesh, options.road));
     };
     RoadCells road;
     road.size = options.roadCell > 0 ? std::max(options.roadCell, 0.1f) : 10.0f; // nothing sensible given: the default
     bool anyRoad = false;
     for (const Mesh& mesh : model.meshes) {
-        if (!solid(mesh) || !named(mesh, options.road)) continue;
+        if (roadOnly || !solid(mesh) || !named(mesh, options.road)) continue;
         anyRoad = true;
         for (size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
             if (mesh.indices[i] >= mesh.vertices.size() || mesh.indices[i + 1] >= mesh.vertices.size() || mesh.indices[i + 2] >= mesh.vertices.size()) continue;
@@ -3942,6 +3943,17 @@ size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOpt
     }
     return turnedAway;
 }
+}
+
+size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options)
+{
+    return Build(model, out, options, false);
+}
+
+void BuildRoad(const Model& model, CollisionMesh& out, const CollisionOptions& options)
+{
+    Build(model, out, options, true);
+}
 
 bool CollideSphere(const CollisionMesh& mesh, const float centre[3], float radius, Contact& deepest, bool wallsOnly)
 {
@@ -4015,6 +4027,22 @@ bool PushOutSphere(const CollisionMesh& mesh, float centre[3], float radius, flo
     if (length > radius * 1.0e-5f)
         for (int a = 0; a < 3; ++a) pushed[a] = moved[a] / length;
     std::copy(at, at + 3, centre);
+    return true;
+}
+
+bool KeepNearRoad(const CollisionMesh& road, float position[3], float distance, float towards[3], float beyond)
+{
+    if (!(distance >= 0) || !(beyond > 0)) return false;
+    Contact nearest; // the deepest a sphere this large reaches into is the nearest there is
+    if (!CollideSphere(road, position, distance + beyond, nearest)) return false;
+    const float x = nearest.point[0] - position[0], z = nearest.point[2] - position[2];
+    const float away = std::sqrt(x * x + z * z);
+    if (!(away > distance)) return false;
+    towards[0] = x / away;
+    towards[1] = 0;
+    towards[2] = z / away;
+    position[0] += towards[0] * (away - distance);
+    position[2] += towards[2] * (away - distance);
     return true;
 }
 }

@@ -34,6 +34,10 @@ struct CollisionOptions {
     // ModelOptions::unitsPerMeter says otherwise. With boxes as well, a triangle near either stays.
     std::vector<std::string> road;
     float roadMargin = 5, roadAbove = 4, roadBelow = 1, roadCell = 10;
+    // How far from the road a car may go, for KeepNearRoad; 0 for as far as it likes. Not used by
+    // BuildCollision: it is here so that it is kept in the same file as the rest. Keep it no wider
+    // than roadMargin, or the car reaches ground where nothing was baked.
+    float roadFence = 0;
     // A triangle counts as ground when it faces up at least this much: the y of its unit normal,
     // 1 for level and 0 for upright. 0.7 is a slope of about 45 degrees.
     float groundSlope = 0.7f;
@@ -83,6 +87,10 @@ bool IsCollisionBounds(const Mesh& mesh, const CollisionOptions& options = {});
 // node or a skin is left out. Returns how many triangles were turned away for being out of range.
 size_t BuildCollision(const Model& model, CollisionMesh& out, const CollisionOptions& options = {});
 
+// Only the road: every triangle of the meshes CollisionOptions::road names, with nothing turned away
+// for being out of range. For KeepNearRoad. Empty when the model has no such mesh.
+void BuildRoad(const Model& model, CollisionMesh& out, const CollisionOptions& options = {});
+
 struct Contact {
     float point[3];        // on the triangle, nearest to the centre of the sphere
     float normal[3];       // unit length, from that point towards the centre
@@ -100,4 +108,12 @@ bool CollideSphere(const CollisionMesh& mesh, const float centre[3], float radiu
 // and the direction it was pushed in (unit length; bounce or slide a velocity off this). False, with
 // `centre` untouched, if it touched nothing.
 bool PushOutSphere(const CollisionMesh& mesh, float centre[3], float radius, float pushed[3], bool wallsOnly = false);
+
+// A fence that follows the road, with nothing to place by hand: stops a car where the map has no wall
+// to stop it, and keeps it within what BuildCollision baked. `road` is from BuildRoad. If `position`
+// is further than `distance` from the road, measured level, it is moved back to that distance, its
+// height left alone, and `towards` is the level direction to the road (unit length; bounce a
+// velocity off it as off a wall). False, with nothing written, if it is near enough, or if there is
+// no road within `distance + beyond` of it: a car in the air over a jump is left to land.
+bool KeepNearRoad(const CollisionMesh& road, float position[3], float distance, float towards[3], float beyond = 10);
 }

@@ -63,7 +63,7 @@ would rather link a library.
 | 10 | Meshlets and GPU culling | |
 | 11 | Meshes that bend: skin from FBX and GLB, up to four joints per vertex (flags, arms, tails) | Done |
 | 12 | Measured against ufbx and cgltf; why not Assimp or the FBX SDK is under [Speed](#speed) | Done |
-| 13 | Collision against a map's own triangles, kept only near the road | Done |
+| 13 | Collision against a map's own triangles, kept only near the road, and a fence along it | Done |
 
 Not supported yet: normal and other texture maps, vertex colours, shape keys (morph targets). A part that cannot be
 read is left out and reported in `Model::warnings`.
@@ -192,6 +192,14 @@ float centre[3] = {x, y, z}, pushed[3];
 if (dxm::PushOutSphere(walls, centre, radius, pushed, true)) {
     // centre is now out of the wall; pushed is the direction it went, to bounce or slide the velocity off
 }
+
+// and a fence that follows the road, for the edges where the map has no wall
+dxm::CollisionMesh road;
+dxm::BuildRoad(map, road, options);          // once: the road alone
+float position[3] = {x, y, z}, towards[3];
+if (dxm::KeepNearRoad(road, position, 3.0f, towards)) {
+    // position is back at 3 m from the road; towards is the way to it, to bounce the velocity off
+}
 ```
 
 - Nothing is simplified: the triangles are those of the file, in a tree (a BVH) that finds the few near a sphere.
@@ -199,6 +207,11 @@ if (dxm::PushOutSphere(walls, centre, radius, pushed, true)) {
 - Most of a map is never reached by a car. With `road`, only triangles within `roadMargin` to the side of the named
   meshes are kept, from `roadBelow` under to `roadAbove` over them. A triangle that reaches into that range is kept
   whole. Too narrow a margin, and a car that leaves the road that far finds nothing to stop it.
+- So keep the car inside what was kept. Walls alone do not: a road runs along open sand as often as along a cliff,
+  and past the margin even a cliff that is drawn is not there. `KeepNearRoad` measures how far a point is from the
+  road, level, and brings it back when that is more than the distance given: a fence with nothing to place, that
+  follows the road when the map changes. Leave it out for a car in the air; it does that itself when no road is
+  within reach. `roadFence` in the options is where to keep the distance, no wider than `roadMargin`.
 - Or say where by hand: a mesh named `COL_Bounds` is not collided with, and triangles that touch its box are kept.
   A few generous cubes in Blender are enough, and both ways can be used together. `dxm::IsCollisionBounds(mesh)`
   tells a game which meshes these are, so that it does not draw them.
@@ -220,7 +233,8 @@ On a racing map of 47,500 triangles, asking at 200,000 points on the road with a
 | The whole map | 47,500 | 2.81 MB | 34 ms | 0.53 us |
 | Near the road (5 m to the side) | 14,722 | 0.87 MB | 13 ms | 0.38 us |
 
-Both find the same 2,075 points that touch a wall. Meshes that move or bend are left out: collision is for the part
+Both find the same 2,075 points that touch a wall. The road alone, for the fence, is 3,306 triangles: 0.19 MB, built in
+2 ms, and 0.6 us to ask how far a point is from it. Meshes that move or bend are left out: collision is for the part
 of a map that stands still.
 
 ## Speed
@@ -282,13 +296,13 @@ drop the file on the window, look; export again and press F5. Started with a dou
 |---|---|
 | Numbers | meshes, draw calls, triangles, vertices, textures loaded, time to read the file, memory on the GPU |
 | View | lit, normals, UV squares, without textures; wireframe; a grid on the ground; the axes; the skeleton |
-| Collision | what a car would hit, in place of the model: ground green, walls orange, the range yellow; how many triangles are kept, memory, time to build; sliders for how far from the road |
+| Collision | what a car would hit, in place of the model: ground green, walls orange, the range yellow, the fence blue; how many triangles are kept, memory, time to build; sliders for how far from the road, and for the fence |
 | Animation | which one plays, a time bar to drag, pause, speed |
 | Warnings | everything in `Model::warnings`: a texture that was not found, weights that were dropped |
 | Meshes | click one to see it alone, with its materials, their transparency mode and textures, and to call it the road or something to drive through |
 
 Keys: Space play and pause, 1 to 4 the view, W wireframe, G grid, A axes, B skeleton, C collision, Ctrl+S save its options, O open another file, F5 read the file again, Esc close.
-The same switches exist on the command line (`--grid --axes --bones --wire --uv --no-texture --only N --collision --skip NAME --road NAME --save-collision`) together with
+The same switches exist on the command line (`--grid --axes --bones --wire --uv --no-texture --only N --collision --skip NAME --road NAME --road-fence M --save-collision`) together with
 `--shot`, and `--panel-shot out.png` saves the panel, so both can be checked without a window. The panel is
 `tools/miniui.h`, some 200 lines on Direct2D and DirectWrite: the viewer has no third-party dependency either.
 
@@ -306,7 +320,7 @@ The same switches exist on the command line (`--grid --axes --bones --wire --uv 
   itself puts every vertex at ten frames (`tests\blender_reference.py` makes that scene). Each model given is also loaded as movable parts
   and has to come out the same.
 - Collision: `tests\collide_test.cpp` checks contacts on a floor and a wall whose answers are plain (face, edge,
-  corner, grazing), the ways of leaving triangles out, options written as text and read back, and for each model given, 400 spheres against a search of
+  corner, grazing), the ways of leaving triangles out, the fence along a road, options written as text and read back, and for each model given, 400 spheres against a search of
   every triangle.
 - C++14: `tests\cpp14_test.cpp` is built as C++14 against the single-file build and loads each model given.
 - Upload: `dxmview model.fbx --shot out.bmp --debug` fails on any D3D12 debug layer message.

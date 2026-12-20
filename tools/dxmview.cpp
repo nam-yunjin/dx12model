@@ -20,6 +20,7 @@
 #include <cwchar>
 #include <memory>
 #include <string>
+#include <map>
 #include <unordered_set>
 #include <vector>
 
@@ -157,6 +158,7 @@ struct Solid {
     UINT vertices = 0;
     std::vector<Box> ranges;
     std::vector<uint8_t> open; // per range, a bit for each side (-z, +x, +z, -x) that has no square next to it
+    std::vector<XMFLOAT3> fence; // two per piece: the edges of the road, moved out by CollisionOptions::roadFence
     Box box;             // around the road, or every mesh not named to drive through
     bool framed = false; // the camera looks at that, not at the whole file
 };
@@ -663,6 +665,10 @@ struct Renderer {
                 thick.push_back(v);
             }
         };
+        if (collision) { // the fence, a little over the road so that the ground does not swallow it
+            const XMVECTOR up = XMVectorSet(0, std::max(0.3f, radius * 0.002f), 0, 0);
+            for (size_t i = 0; i + 1 < solid.fence.size(); i += 2) wide(XMLoadFloat3(&solid.fence[i]) + up, XMLoadFloat3(&solid.fence[i + 1]) + up, {0.35f, 0.85f, 1.0f, 1}, 2.5f);
+        }
         if (view.axes) { // from the origin of the file: X red, Y green (up), Z blue
             const float arm = radius * 0.3f;
             wide(XMVectorZero(), XMVectorSet(arm, 0, 0, 0), {0.95f, 0.25f, 0.25f, 1}, 4);
@@ -854,6 +860,44 @@ void BuildSolid(Renderer& r, Scene& s)
             for (int side = 0; side < 4; ++side)
                 if (!there.count(key(s.solid.ranges[i], next[side][0], next[side][1]))) s.solid.open[i] |= uint8_t(1 << side);
     }
+    // The fence: every edge of the road that only one triangle has is its rim, and is moved away from that
+    // triangle by the distance. Corners are left as they fall, which shows well enough where it runs.
+    s.solid.fence.clear();
+    if (g_collide.roadFence > 0 && s.roads) {
+        dxm::CollisionMesh road;
+        dxm::BuildRoad(s.still, road, g_collide);
+        struct Edge {
+            const float* a;
+            const float* b;
+            const float* other;
+            int count = 0;
+        };
+        const auto point = [](const float* p) { // corners that are in the same place are the same corner, whatever vertex they came from
+            return uint64_t(uint32_t(std::lround(p[0] * 200)) & 0x1FFFFF) << 42 | uint64_t(uint32_t(std::lround(p[1] * 200)) & 0x1FFFFF) << 21 | uint64_t(uint32_t(std::lround(p[2] * 200)) & 0x1FFFFF);
+        };
+        std::map<std::pair<uint64_t, uint64_t>, Edge> edges;
+        for (size_t t = 0; t < road.TriangleCount(); ++t)
+            for (int k = 0; k < 3; ++k) {
+                const float* a = &road.triangles[t * 9 + size_t(k) * 3];
+                const float* b = &road.triangles[t * 9 + size_t((k + 1) % 3) * 3];
+                const uint64_t ka = point(a), kb = point(b);
+                Edge& e = edges[{std::min(ka, kb), std::max(ka, kb)}];
+                e.a = a, e.b = b, e.other = &road.triangles[t * 9 + size_t((k + 2) % 3) * 3];
+                ++e.count;
+            }
+        for (const auto& entry : edges) {
+            const Edge& e = entry.second;
+            if (e.count != 1) continue;
+            float nx = e.b[2] - e.a[2], nz = e.a[0] - e.b[0];
+            const float length = std::sqrt(nx * nx + nz * nz);
+            if (!(length > 0)) continue;
+            nx /= length, nz /= length;
+            if (nx * (e.other[0] - e.a[0]) + nz * (e.other[2] - e.a[2]) > 0) nx = -nx, nz = -nz;
+            const float d = g_collide.roadFence;
+            s.solid.fence.push_back({e.a[0] + nx * d, e.a[1], e.a[2] + nz * d});
+            s.solid.fence.push_back({e.b[0] + nx * d, e.b[1], e.b[2] + nz * d});
+        }
+    }
     r.CreateSolid(s.collision, s.solid);
     // What the camera looks at: the road when one is named, or else every mesh not named to drive through.
     // Not the triangles kept, so that it stays put while the range is changed.
@@ -1034,7 +1078,7 @@ HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s,
         ui.Label(L"Built in", MiniUI::kText, Fixed(s.collisionMs, 1) + L" ms");
         ui.Label(L"Memory", MiniUI::kText,
                  Fixed(double(hit.triangles.size() * 4 + hit.sources.size() * 5 + hit.nodes.size() * sizeof(dxm::CollisionMesh::Node)) / 1048576.0, 2) + L" MB");
-        if (view.collision) ui.Label(L"Green is ground, orange is wall, yellow is the range", MiniUI::kDim);
+        if (view.collision) ui.Label(g_collide.roadFence > 0 && s.roads ? L"Green ground, orange wall, yellow range, blue fence" : L"Green is ground, orange is wall, yellow is the range", MiniUI::kDim);
     }
     if (s.roads) { // how far from the road collision is kept
         ui.Label(L"Kept near the road", MiniUI::kText, Count(s.roads) + (s.roads == 1 ? L" mesh" : L" meshes"));
@@ -1042,6 +1086,9 @@ HRESULT DrawPanel(MiniUI& ui, ID2D1RenderTarget* target, float height, Scene& s,
         if (ui.Slider(L"Above  " + Fixed(g_collide.roadAbove, 1) + L" m", g_collide.roadAbove, 0, 30)) view.rebuild = true;
         if (ui.Slider(L"Below  " + Fixed(g_collide.roadBelow, 1) + L" m", g_collide.roadBelow, 0, 10)) view.rebuild = true;
         if (ui.Slider(L"Squares of  " + Fixed(g_collide.roadCell, 1) + L" m", g_collide.roadCell, 1, 50)) view.rebuild = true;
+        // the fence a game keeps a car inside with dxm::KeepNearRoad: not baked, only kept in the file
+        if (ui.Slider(g_collide.roadFence > 0 ? L"Fence at  " + Fixed(g_collide.roadFence, 1) + L" m" : std::wstring(L"Fence  none"), g_collide.roadFence, 0, 40)) view.rebuild = true;
+        if (g_collide.roadFence > g_collide.roadMargin) ui.Label(L"The fence is past what is kept: nothing stops a car out there", MiniUI::kDim);
     } else {
         ui.Label(L"Pick a mesh below to call it the road", MiniUI::kDim);
     }
@@ -1347,6 +1394,7 @@ int wmain(int argc, wchar_t** argv)
         else if (is(L"--road-margin") && i + 1 < argc) g_collide.roadMargin = float(_wtof(argv[++i])), asked = true;
         else if (is(L"--road-above") && i + 1 < argc) g_collide.roadAbove = float(_wtof(argv[++i])), asked = true;
         else if (is(L"--road-cell") && i + 1 < argc) g_collide.roadCell = float(_wtof(argv[++i])), asked = true;
+        else if (is(L"--road-fence") && i + 1 < argc) g_collide.roadFence = float(_wtof(argv[++i])), asked = true;
         else if (is(L"--debug")) debug = true;
         else if (is(L"--cpu-skin")) cpuSkin = true;
         else if (is(L"--shot") && i + 1 < argc) shot = argv[++i];
@@ -1362,7 +1410,8 @@ int wmain(int argc, wchar_t** argv)
     if (usage) {
         std::fputs("usage: dxmview [file.fbx|file.glb] [--textures DIR] [--time SECONDS] [--yaw DEG] [--pitch DEG] [--zoom F]\n"
                    "               [--normals | --uv | --no-texture] [--wire] [--grid] [--axes] [--bones] [--only MESH]\n"
-                   "               [--collision] [--skip NAME]... [--road NAME]... [--road-margin M] [--road-above M] [--road-cell M] [--save-collision]\n"
+                   "               [--collision] [--skip NAME]... [--road NAME]... [--road-margin M] [--road-above M] [--road-cell M] [--road-fence M]\n"
+                   "               [--save-collision]\n"
                    "               [--shot out.bmp] [--panel-shot out.png] [--cpu-skin] [--debug]\n"
                    "without a file, a dialog asks for one\n"
                    "in the window: drag to turn, wheel to zoom, drop a file or press O to show another, F5 to read it again,\n"

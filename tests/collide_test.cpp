@@ -191,11 +191,55 @@ static void Filters()
     Check(dxm::BuildCollision(empty, mesh) == 0 && mesh.nodes.empty() && !dxm::CollideSphere(mesh, atWall, 1, c), "an empty model collides with nothing");
 }
 
+// A fence along the road: the 10 x 10 floor is the road, with a rock beside it that is not.
+static void Fence()
+{
+    dxm::Model model = Room();
+    model.meshes[0].name = "Road";
+    dxm::CollisionOptions options;
+    options.road.push_back("Road");
+    dxm::CollisionMesh road;
+    dxm::BuildRoad(model, road, options);
+    Check(road.TriangleCount() == 2 && road.ranges.empty() && model.meshes[road.sources[0]].name == "Road", "the road alone is the two triangles of the floor");
+
+    float towards[3] = {9, 9, 9};
+    float on[3] = {5, 0.5f, 5};
+    Check(!dxm::KeepNearRoad(road, on, 3, towards) && Near3(on, 5, 0.5f, 5) && towards[0] == 9, "on the road nothing is moved or written");
+    float beside[3] = {12, 0.5f, 5};
+    Check(!dxm::KeepNearRoad(road, beside, 3, towards) && Near3(beside, 12, 0.5f, 5), "nor a little way off it");
+    float off[3] = {15, 0.5f, 5};
+    Check(dxm::KeepNearRoad(road, off, 3, towards) && Near3(off, 13, 0.5f, 5) && Near3(towards, -1, 0, 0), "too far off, it is brought back to the distance, towards the road");
+    float pastCorner[3] = {14, 2, 13};
+    Check(dxm::KeepNearRoad(road, pastCorner, 3, towards) && Near(std::hypot(pastCorner[0] - 10, pastCorner[2] - 10), 3) && Near(pastCorner[1], 2),
+          "past a corner the distance is to the corner, and the height stays");
+    Check(Near(towards[0], -0.8f) && Near(towards[1], 0) && Near(towards[2], -0.6f), "and the way back points at it, level");
+    float edge[3] = {11, 0, 5};
+    Check(dxm::KeepNearRoad(road, edge, 0, towards) && Near3(edge, 10, 0, 5), "a distance of nothing holds it on the road itself");
+    float lost[3] = {30, 0, 5};
+    Check(!dxm::KeepNearRoad(road, lost, 3, towards) && Near3(lost, 30, 0, 5), "with no road within reach it is left alone");
+    Check(dxm::KeepNearRoad(road, lost, 3, towards, 20) && Near3(lost, 13, 0, 5), "unless told to look further");
+    float inAir[3] = {15, 30, 5};
+    Check(!dxm::KeepNearRoad(road, inAir, 3, towards), "high over a jump counts as out of reach");
+    Check(!dxm::KeepNearRoad(road, off, -1, towards) && !dxm::KeepNearRoad(road, off, 3, towards, 0), "a distance below nothing or no reach does nothing");
+
+    options.road[0] = "NoSuchMesh";
+    dxm::BuildRoad(model, road, options);
+    Check(road.nodes.empty() && !dxm::KeepNearRoad(road, off, 3, towards), "a map without the road has no fence");
+    options.road.clear();
+    dxm::BuildRoad(model, road, options);
+    Check(road.nodes.empty(), "and neither has one where no road is named");
+    // skipped wins: a road that is also to be driven through is not there
+    options.road.push_back("Road");
+    options.skip.push_back("Road");
+    dxm::BuildRoad(model, road, options);
+    Check(road.nodes.empty(), "a road that is skipped is not a road");
+}
+
 // The slow way: every triangle, the same rule for which is nearest.
 static bool Same(const dxm::CollisionOptions& a, const dxm::CollisionOptions& b)
 {
     return a.skip == b.skip && a.road == b.road && a.bounds == b.bounds && a.groundSlope == b.groundSlope && a.roadMargin == b.roadMargin &&
-           a.roadAbove == b.roadAbove && a.roadBelow == b.roadBelow && a.roadCell == b.roadCell;
+           a.roadAbove == b.roadAbove && a.roadBelow == b.roadBelow && a.roadCell == b.roadCell && a.roadFence == b.roadFence;
 }
 
 // The options as text: what is written is read back the same, and what cannot be understood is refused.
@@ -211,6 +255,7 @@ static void AsText(const wchar_t* folder)
     chosen.roadAbove = 12.25f;
     chosen.roadBelow = 0;
     chosen.roadCell = 48.5f;
+    chosen.roadFence = 3.3f;
     const std::string text = dxm::WriteCollisionOptions(chosen);
     Check(bool(read(text, back)) && Same(chosen, back), "options written as text are read back the same");
     Check(bool(read(dxm::WriteCollisionOptions(dxm::CollisionOptions()), back)) && Same(back, dxm::CollisionOptions()), "so are the defaults");
@@ -328,6 +373,7 @@ int wmain(int argc, wchar_t** argv)
     std::setlocale(LC_ALL, ""); // or %ls prints nothing for a path that is not ASCII
     ByHand();
     Filters();
+    Fence();
     {
         wchar_t temp[MAX_PATH] = L".";
         GetTempPathW(MAX_PATH, temp);
