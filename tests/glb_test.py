@@ -381,10 +381,14 @@ def check_model(exe, path, *opts):
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     exe = os.path.abspath(sys.argv[1])
+    models = [p for p in sys.argv[2:] if p != "--no-gpu"]
     with tempfile.TemporaryDirectory() as tmp:
         synthetic(exe, tmp)
-        rendering(os.path.join(os.path.dirname(exe), "dxmview.exe"), tmp)
+        if "--no-gpu" in sys.argv[2:]:
+            print("rendering: skipped, --no-gpu")
+        else:
+            rendering(os.path.join(os.path.dirname(exe), "dxmview.exe"), tmp)
         damaged(exe, tmp)
-    for p in sys.argv[2:]:
+    for p in models:
         check_model(exe, p)
         check_model(exe, p, "--pose", "rest")  # as movable parts put back where they rest

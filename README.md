@@ -1,5 +1,7 @@
 # dx12model
 
+[![CI](https://github.com/nam-yunjin/dx12model/actions/workflows/ci.yml/badge.svg)](https://github.com/nam-yunjin/dx12model/actions/workflows/ci.yml)
+
 Load FBX and GLB models into DirectX 12 with a few lines of C++.
 
 GPU-ready output, small source, no third-party dependency.
@@ -286,6 +288,9 @@ build\dxmview.exe model.fbx --shot a.bmp --time 0.5 # a picture of the animation
 build\dxmdump.exe model.fbx --mesh     # converted meshes, warnings, timing; --nodes adds the parts and animations
 build\dxmdump.exe model.fbx            # raw node tree
 ```
+
+On every push and pull request, GitHub Actions runs `build.ps1` and `test.ps1 -NoGpu` on a Windows runner without a GPU,
+so the texture test and the GLB rendering checks run only on a machine with one.
 
 ## Viewer
 

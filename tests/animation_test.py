@@ -577,8 +577,10 @@ if __name__ == "__main__":
         damaged_glb(exe, tmp)
         damaged_skin(exe, tmp)
         damaged_skin_glb(exe, tmp)
-    for ref in sys.argv[2:]:
+    for ref in (a for a in sys.argv[2:] if a != "--no-gpu"):
         blender(exe, ref)
         view = os.path.join(os.path.dirname(exe), "dxmview.exe")
-        if os.path.exists(view):
+        if "--no-gpu" in sys.argv[2:]:
+            print(f"{os.path.basename(ref)}: shader skipped, --no-gpu")
+        elif os.path.exists(view):
             shader(view, ref)
